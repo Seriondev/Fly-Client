@@ -1,4 +1,4 @@
-name: Build Vizko Client v1.0.0
+name: Build Vizko Client v1.0.1
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -13,9 +13,24 @@ jobs:
       - name: Ambil source mod lama
         run: |
           cat > ambil.py <<'EOF'
-          import os, subprocess, yaml
-          for n in ['fps', 'music', 'anchor']:
-              doc = yaml.safe_load(open(f'mods-lama/{n}.yml', encoding='utf-8'))
+          import glob, os, subprocess, sys, yaml
+          files = [f for f in glob.glob('**/*', recursive=True) + glob.glob('.github/**/*', recursive=True)
+                   if f.endswith(('.yml', '.yaml', '.txt'))]
+          marks = {'fps': "rootProject.name = 'vizkofps'", 'music': "rootProject.name = 'vizkomusic'",
+                   'anchor': "rootProject.name = 'anchorassist'"}
+          found = {}
+          for f in files:
+              body = open(f, encoding='utf-8', errors='ignore').read()
+              if 'Build Vizko Client' in body: continue
+              for n, m in marks.items():
+                  if m in body: found[n] = f
+          missing = [n for n in marks if n not in found]
+          if missing:
+              print('File di repo:', files)
+              sys.exit('BELUM DIUPLOAD: ' + ', '.join(missing))
+          for n, f in found.items():
+              print(n, '->', f)
+              doc = yaml.safe_load(open(f, encoding='utf-8'))
               os.makedirs(f'_src/{n}', exist_ok=True)
               for s in doc['jobs']['build']['steps']:
                   run = s.get('run', '')
@@ -39,7 +54,7 @@ jobs:
           echo 'org.gradle.jvmargs=-Xmx2G' > gradle.properties
           cat > build.gradle <<'EOF'
           plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
-          version = '1.0.0'
+          version = '1.0.1'
           repositories {
               mavenCentral()
               maven { url = 'https://maven.maxhenkel.de/repository/public' }
@@ -60,7 +75,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "vizkoclient",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "name": "Vizko Client",
             "authors": ["Vizko Vico"],
             "environment": "client",
@@ -510,5 +525,5 @@ jobs:
       - run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: vizkoclient-v1.0.0-mc1.21.10
+          name: vizkoclient-v1.0.1-mc1.21.10
           path: build/libs/*.jar
