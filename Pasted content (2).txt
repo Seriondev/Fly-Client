@@ -1,0 +1,470 @@
+name: Build Anchor Assist
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
+      - name: Buat source code
+        run: |
+          mkdir -p src/main/resources src/main/java/com/vizko/anchorassist
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'anchorassist'
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.11-SNAPSHOT'
+          }
+
+          version = '1.0.0'
+          group = 'com.vizko'
+          base { archivesName = 'anchorassist' }
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.17.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.3+1.21.10'
+          }
+
+          java {
+              toolchain { languageVersion = JavaLanguageVersion.of(21) }
+          }
+          EOF
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "anchorassist",
+            "version": "1.0.0",
+            "name": "Anchor Assist",
+            "description": "Hold a key: anchor, glowstone, sword. Settings: /anchor",
+            "environment": "client",
+            "entrypoints": { "client": ["com.vizko.anchorassist.AnchorAssist"] },
+            "depends": {
+              "fabricloader": ">=0.17.0",
+              "minecraft": "1.21.10",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+          cat > src/main/java/com/vizko/anchorassist/Config.java <<'EOF'
+          package com.vizko.anchorassist;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class Config {
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("anchorassist.json");
+
+              public boolean enabled = true;
+              // >= 0 tombol keyboard (GLFW), <= -100 tombol mouse
+              public int key = 82; // R
+              // jeda dalam tick (1 tick = 50 ms)
+              public int delayPlace = 1;   // pilih anchor -> taruh
+              public int delayGlow = 1;    // taruh -> pilih glowstone
+              public int delayCharge = 1;  // pilih glowstone -> klik kanan
+              public int delaySword = 1;   // charge -> pilih sword
+              public int delayBoom = 1;    // pilih sword -> klik kanan
+              public int delayLoop = 4;    // jeda sebelum ulang
+              public boolean loop = false;
+              public boolean backToAnchor = true;
+
+              public static Config load() {
+                  try {
+                      if (Files.exists(FILE)) {
+                          Config c = GSON.fromJson(Files.readString(FILE), Config.class);
+                          if (c != null) return c;
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+                  return new Config();
+              }
+
+              public void save() {
+                  try {
+                      Files.writeString(FILE, GSON.toJson(this));
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/com/vizko/anchorassist/AnchorAssist.java <<'EOF'
+          package com.vizko.anchorassist;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.client.Minecraft;
+          import org.lwjgl.glfw.GLFW;
+
+          public class AnchorAssist implements ClientModInitializer {
+              public static Config config;
+              private static boolean openGui = false;
+              private final Sequence sequence = new Sequence();
+              private boolean wasDown = false;
+
+              @Override
+              public void onInitializeClient() {
+                  config = Config.load();
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> {
+                      for (String name : new String[]{"anchor", "anchorassist"}) {
+                          dispatcher.register(ClientCommandManager.literal(name).executes(ctx -> {
+                              openGui = true; // dibuka di tick berikutnya, setelah chat tertutup
+                              return 1;
+                          }));
+                      }
+                  });
+
+                  ClientTickEvents.START_CLIENT_TICK.register(this::tick);
+              }
+
+              private void tick(Minecraft mc) {
+                  if (openGui && mc.screen == null) {
+                      openGui = false;
+                      mc.setScreen(new ConfigScreen());
+                      return;
+                  }
+                  if (mc.player == null || mc.level == null || mc.gameMode == null) {
+                      sequence.reset();
+                      wasDown = false;
+                      return;
+                  }
+
+                  boolean down = isDown(mc, config.key);
+                  boolean pressed = down && !wasDown;
+                  wasDown = down;
+
+                  // lepas tombol / buka menu = berhenti
+                  if (!config.enabled || mc.screen != null || !down) {
+                      sequence.reset();
+                      return;
+                  }
+                  if (pressed) sequence.start(mc);
+                  sequence.tick(mc);
+              }
+
+              private static boolean isDown(Minecraft mc, int key) {
+                  long window = mc.getWindow().handle();
+                  if (key <= -100) return GLFW.glfwGetMouseButton(window, -key - 100) == GLFW.GLFW_PRESS;
+                  if (key < 32) return false;
+                  return GLFW.glfwGetKey(window, key) == GLFW.GLFW_PRESS;
+              }
+          }
+          EOF
+          cat > src/main/java/com/vizko/anchorassist/Sequence.java <<'EOF'
+          package com.vizko.anchorassist;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.tags.ItemTags;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.RespawnAnchorBlock;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.HitResult;
+
+          import java.util.function.Predicate;
+
+          public class Sequence {
+              private enum Step { IDLE, PLACE, TO_GLOW, CHARGE, TO_SWORD, BOOM, LOOP }
+
+              private Step step = Step.IDLE;
+              private int wait = 0;
+              private int tries = 0;
+
+              public void reset() {
+                  step = Step.IDLE;
+                  wait = 0;
+                  tries = 0;
+              }
+
+              public void start(Minecraft mc) {
+                  reset();
+                  int anchor = find(mc, s -> s.is(Items.RESPAWN_ANCHOR));
+                  if (anchor < 0) { fail(mc, "Gak ada Respawn Anchor di hotbar"); return; }
+                  if (find(mc, s -> s.is(Items.GLOWSTONE)) < 0) { fail(mc, "Gak ada Glowstone di hotbar"); return; }
+                  if (find(mc, s -> s.is(ItemTags.SWORDS)) < 0) { fail(mc, "Gak ada Sword di hotbar"); return; }
+                  if (mc.player.isShiftKeyDown()) { fail(mc, "Jangan sambil sneak"); return; }
+                  select(mc, anchor);
+                  next(Step.PLACE, AnchorAssist.config.delayPlace);
+              }
+
+              public void tick(Minecraft mc) {
+                  if (step == Step.IDLE) return;
+                  if (wait > 0 && --wait > 0) return;
+                  Config c = AnchorAssist.config;
+
+                  switch (step) {
+                      case PLACE -> {
+                          BlockHitResult hit = target(mc);
+                          if (hit == null) { fail(mc, "Arahin crosshair ke block"); return; }
+                          // kalau yang dibidik sudah anchor, gak usah taruh lagi
+                          if (!isAnchor(mc, hit.getBlockPos()) && !click(mc, hit)) {
+                              fail(mc, "Anchor gagal ditaruh");
+                              return;
+                          }
+                          next(Step.TO_GLOW, c.delayGlow);
+                      }
+                      case TO_GLOW -> {
+                          int slot = find(mc, s -> s.is(Items.GLOWSTONE));
+                          if (slot < 0) { fail(mc, "Glowstone habis"); return; }
+                          select(mc, slot);
+                          next(Step.CHARGE, c.delayCharge);
+                      }
+                      case CHARGE -> {
+                          BlockHitResult hit = target(mc);
+                          if (hit == null || !isAnchor(mc, hit.getBlockPos())) { retry(mc); return; }
+                          // pastikan yang dipegang glowstone
+                          if (!mc.player.getMainHandItem().is(Items.GLOWSTONE)) { next(Step.TO_GLOW, 1); return; }
+                          if (charge(mc, hit.getBlockPos()) == 0) click(mc, hit);
+                          next(Step.TO_SWORD, c.delaySword);
+                      }
+                      case TO_SWORD -> {
+                          int slot = find(mc, s -> s.is(ItemTags.SWORDS));
+                          if (slot < 0) { fail(mc, "Sword gak ada"); return; }
+                          select(mc, slot);
+                          next(Step.BOOM, c.delayBoom);
+                      }
+                      case BOOM -> {
+                          BlockHitResult hit = target(mc);
+                          if (hit == null || !isAnchor(mc, hit.getBlockPos()) || charge(mc, hit.getBlockPos()) == 0) {
+                              retry(mc);
+                              return;
+                          }
+                          click(mc, hit);
+                          if (c.backToAnchor) {
+                              int slot = find(mc, s -> s.is(Items.RESPAWN_ANCHOR));
+                              if (slot >= 0) select(mc, slot);
+                          }
+                          if (c.loop) next(Step.LOOP, c.delayLoop);
+                          else step = Step.IDLE;
+                      }
+                      case LOOP -> start(mc);
+                      default -> { }
+                  }
+              }
+
+              private void next(Step s, int delay) {
+                  step = s;
+                  wait = Math.max(1, delay);
+                  tries = 0;
+              }
+
+              // tunggu maksimal 10 tick kalau target belum pas
+              private void retry(Minecraft mc) {
+                  if (++tries > 10) fail(mc, "Crosshair gak kena anchor");
+              }
+
+              private void fail(Minecraft mc, String msg) {
+                  mc.player.displayClientMessage(Component.literal("[Anchor Assist] " + msg), true);
+                  reset();
+              }
+
+              private static BlockHitResult target(Minecraft mc) {
+                  if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) return hit;
+                  return null;
+              }
+
+              private static boolean isAnchor(Minecraft mc, BlockPos pos) {
+                  return mc.level.getBlockState(pos).is(Blocks.RESPAWN_ANCHOR);
+              }
+
+              private static int charge(Minecraft mc, BlockPos pos) {
+                  BlockState state = mc.level.getBlockState(pos);
+                  return state.is(Blocks.RESPAWN_ANCHOR) ? state.getValue(RespawnAnchorBlock.CHARGE) : 0;
+              }
+
+              private static boolean click(Minecraft mc, BlockHitResult hit) {
+                  InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+                  if (result.consumesAction()) {
+                      mc.player.swing(InteractionHand.MAIN_HAND);
+                      return true;
+                  }
+                  return false;
+              }
+
+              private static int find(Minecraft mc, Predicate<ItemStack> match) {
+                  for (int i = 0; i < 9; i++) {
+                      if (match.test(mc.player.getInventory().getItem(i))) return i;
+                  }
+                  return -1;
+              }
+
+              private static void select(Minecraft mc, int slot) {
+                  mc.player.getInventory().setSelectedSlot(slot);
+              }
+          }
+          EOF
+          cat > src/main/java/com/vizko/anchorassist/ConfigScreen.java <<'EOF'
+          package com.vizko.anchorassist;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.AbstractSliderButton;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.KeyEvent;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+
+          import java.util.function.IntConsumer;
+
+          public class ConfigScreen extends Screen {
+              private boolean binding = false;
+              private Button keyButton;
+
+              public ConfigScreen() {
+                  super(Component.literal("Anchor Assist"));
+              }
+
+              @Override
+              protected void init() {
+                  Config c = AnchorAssist.config;
+                  int left = width / 2 - 155;
+                  int right = width / 2 + 5;
+                  int y = 28;
+
+                  toggle(left, y, "Mod", c.enabled, () -> c.enabled = !c.enabled);
+                  keyButton = addRenderableWidget(Button.builder(keyText(), b -> {
+                      binding = true;
+                      b.setMessage(Component.literal("> tekan tombol <"));
+                  }).bounds(right, y, 150, 20).build());
+
+                  y += 24;
+                  slider(left, y, "Anchor > taruh", c.delayPlace, v -> c.delayPlace = v);
+                  slider(right, y, "Taruh > glowstone", c.delayGlow, v -> c.delayGlow = v);
+                  y += 24;
+                  slider(left, y, "Glowstone > klik", c.delayCharge, v -> c.delayCharge = v);
+                  slider(right, y, "Klik > sword", c.delaySword, v -> c.delaySword = v);
+                  y += 24;
+                  slider(left, y, "Sword > klik", c.delayBoom, v -> c.delayBoom = v);
+                  slider(right, y, "Jeda ulang", c.delayLoop, v -> c.delayLoop = v);
+                  y += 24;
+                  toggle(left, y, "Ulang saat ditahan", c.loop, () -> c.loop = !c.loop);
+                  toggle(right, y, "Balik ke anchor", c.backToAnchor, () -> c.backToAnchor = !c.backToAnchor);
+                  y += 28;
+                  addRenderableWidget(Button.builder(Component.literal("Selesai"), b -> onClose())
+                          .bounds(width / 2 - 75, y, 150, 20).build());
+              }
+
+              private void toggle(int x, int y, String label, boolean value, Runnable flip) {
+                  addRenderableWidget(Button.builder(Component.literal(label + ": " + (value ? "ON" : "OFF")), b -> {
+                      flip.run();
+                      rebuildWidgets();
+                  }).bounds(x, y, 150, 20).build());
+              }
+
+              private void slider(int x, int y, String label, int start, IntConsumer set) {
+                  addRenderableWidget(new AbstractSliderButton(x, y, 150, 20, Component.empty(), (start - 1) / 19.0) {
+                      { updateMessage(); }
+
+                      private int ticks() {
+                          return 1 + (int) Math.round(value * 19);
+                      }
+
+                      @Override
+                      protected void updateMessage() {
+                          setMessage(Component.literal(label + ": " + ticks() + "t"));
+                      }
+
+                      @Override
+                      protected void applyValue() {
+                          set.accept(ticks());
+                      }
+                  });
+              }
+
+              private Component keyText() {
+                  int key = AnchorAssist.config.key;
+                  InputConstants.Key k = key <= -100
+                          ? InputConstants.Type.MOUSE.getOrCreate(-key - 100)
+                          : InputConstants.Type.KEYSYM.getOrCreate(key);
+                  return Component.literal("Keybind: ").append(k.getDisplayName());
+              }
+
+              private void bind(int key) {
+                  AnchorAssist.config.key = key;
+                  binding = false;
+                  keyButton.setMessage(keyText());
+              }
+
+              @Override
+              public boolean keyPressed(KeyEvent event) {
+                  if (binding) {
+                      if (event.key() == InputConstants.KEY_ESCAPE) bind(AnchorAssist.config.key);
+                      else if (event.key() >= 32) bind(event.key());
+                      return true;
+                  }
+                  return super.keyPressed(event);
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                  // tombol tengah / samping bisa dipakai, klik kiri-kanan tidak
+                  if (binding && event.button() >= 2) {
+                      bind(-100 - event.button());
+                      return true;
+                  }
+                  return super.mouseClicked(event, doubleClick);
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                  super.render(g, mouseX, mouseY, delta);
+                  g.drawCenteredString(font, title, width / 2, 12, 0xFFFFFFFF);
+              }
+
+              @Override
+              public void onClose() {
+                  AnchorAssist.config.save();
+                  super.onClose();
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnchorAssist-1.21.10
+          path: build/libs/*.jar

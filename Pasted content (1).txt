@@ -1,0 +1,1613 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - name: Tulis source
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'VZEOF'
+          pluginManagement { repositories { maven { url = 'https://maven.fabricmc.net/' }; gradlePluginPortal() } }
+          rootProject.name = 'vizkomusic'
+          VZEOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'VZEOF'
+          plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
+          version = '1.10.0'
+          repositories {
+              mavenCentral()
+              maven { url = 'https://maven.maxhenkel.de/repository/public' }
+          }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.17.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.4+1.21.10'
+              compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.6.0'
+              implementation 'javazoom:jlayer:1.0.1'
+              include 'javazoom:jlayer:1.0.1'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/fabric.mod.json')"
+          cat > 'src/main/resources/fabric.mod.json' <<'VZEOF'
+          {
+            "schemaVersion": 1,
+            "id": "vizkomusic",
+            "version": "1.10.0",
+            "name": "Vizko Music",
+            "environment": "client",
+            "entrypoints": { "client": ["vizko.music.Main"], "voicechat": ["vizko.music.VoicePlugin"] },
+            "depends": { "minecraft": "1.21.10", "fabricloader": ">=0.17.0", "fabric-api": "*" }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/lang/en_us.json')"
+          cat > 'src/main/resources/assets/vizkomusic/lang/en_us.json' <<'VZEOF'
+          {
+            "key.vizkomusic.open": "Buka Vizko Music",
+            "key.category.vizkomusic.main": "Vizko Music"
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Main.java')"
+          cat > 'src/main/java/vizko/music/Main.java' <<'VZEOF'
+          package vizko.music;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.resources.ResourceLocation;
+
+          public class Main implements ClientModInitializer {
+              public static KeyMapping KEY;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping.Category cat = KeyMapping.Category.register(
+                          ResourceLocation.fromNamespaceAndPath("vizkomusic", "main"));
+                  KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.vizkomusic.open", InputConstants.Type.KEYSYM, 345, cat)); // Right Ctrl
+
+                  Player.INSTANCE.start();
+
+                  // di dalam game
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      Lyrics.update();
+                      while (KEY.consumeClick()) if (mc.screen == null) mc.setScreen(new MusicScreen(null));
+                  });
+                  // di main menu / GUI apa pun
+                  ScreenEvents.AFTER_INIT.register((mc, screen, w, h) ->
+                      ScreenKeyboardEvents.afterKeyPress(screen).register((s, event) -> {
+                          if (!(s instanceof MusicScreen) && KEY.matches(event))
+                              Minecraft.getInstance().setScreen(new MusicScreen(s));
+                      }));
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Player.java')"
+          cat > 'src/main/java/vizko/music/Player.java' <<'VZEOF'
+          package vizko.music;
+
+          import javazoom.jl.decoder.*;
+          import net.minecraft.client.Minecraft;
+          import org.lwjgl.openal.AL10;
+
+          import java.io.*;
+          import java.nio.ShortBuffer;
+          import java.nio.file.*;
+          import java.util.*;
+          import org.lwjgl.system.MemoryUtil;
+
+          public class Player extends Thread {
+              public static final Player INSTANCE = new Player();
+              public static final int[] FREQ = {60, 230, 910, 3600, 14000};
+
+              public final float[] eq = new float[5];
+              public volatile float volume = 0.7f;
+              public volatile boolean shuffle = false;
+              public volatile int loop = 1; // 0 mati, 1 semua, 2 satu
+              public volatile List<Path> songs = new ArrayList<>();
+              public volatile Path current;
+              public volatile boolean paused;
+              public volatile String error = "";
+              private volatile Path request;
+              private volatile boolean stopRequest;
+              public volatile float position, duration;
+              public final Set<String> favorites = java.util.concurrent.ConcurrentHashMap.newKeySet();
+              public volatile boolean favOnly;
+              public volatile String playlist;
+              public volatile Path durationOf;
+              private final float[] vocal = new float[36000];
+              private float low, high, average;
+              private Path analyzed;
+              public volatile int theme, mode, fontId;
+              public volatile float guiSize = 1f, opacity = 0.93f, dim = 0.4f;
+              public volatile boolean anim = true;
+              public final Map<String, LinkedHashSet<String>> playlists = new LinkedHashMap<>();
+              public volatile boolean voiceOn;
+              public volatile float voiceVolume = 0.5f;
+              public final java.util.concurrent.ArrayBlockingQueue<short[]> voiceQueue =
+                      new java.util.concurrent.ArrayBlockingQueue<>(100); // maks 2 detik
+              private final short[] frame = new short[960];
+              private int frameFill;
+              private double resamplePos;
+              private volatile float startAt;
+              private final Deque<Path> history = new ArrayDeque<>();
+
+              private int source;
+              private int[] buffers;
+              private final float[][] z = new float[2][10];
+              private final Random random = new Random();
+
+              private Player() { super("VizkoMusic"); setDaemon(true); load(); }
+
+              public Path folder() { return Minecraft.getInstance().gameDirectory.toPath().resolve("music"); }
+              private Path config() { return Minecraft.getInstance().gameDirectory.toPath().resolve("config/vizkomusic.properties"); }
+
+              public void scan() {
+                  try {
+                      Files.createDirectories(folder());
+                      try (var s = Files.list(folder())) {
+                          songs = s.filter(p -> p.getFileName().toString().toLowerCase().endsWith(".mp3"))
+                                  .sorted().toList();
+                      }
+                  } catch (IOException e) { error = "Folder tidak bisa dibaca"; }
+              }
+
+              private void load() {
+                  try (var in = Files.newInputStream(config())) {
+                      Properties p = new Properties();
+                      p.load(in);
+                      volume = Float.parseFloat(p.getProperty("volume", "0.7"));
+                      shuffle = Boolean.parseBoolean(p.getProperty("shuffle"));
+                      loop = Integer.parseInt(p.getProperty("loop", "1"));
+                      voiceOn = Boolean.parseBoolean(p.getProperty("voiceOn"));
+                      voiceVolume = Float.parseFloat(p.getProperty("voiceVolume", "0.5"));
+                      theme = Integer.parseInt(p.getProperty("theme", "0"));
+                      mode = Integer.parseInt(p.getProperty("mode", "0"));
+                      fontId = Integer.parseInt(p.getProperty("font", "0"));
+                      guiSize = Float.parseFloat(p.getProperty("guiSize", "1"));
+                      opacity = Float.parseFloat(p.getProperty("opacity", "0.93"));
+                      dim = Float.parseFloat(p.getProperty("dim", "0.4"));
+                      anim = Boolean.parseBoolean(p.getProperty("anim", "true"));
+                      for (String f : p.getProperty("fav", "").split("/")) if (!f.isEmpty()) favorites.add(f);
+                      for (int i = 0; i < 5; i++) eq[i] = Float.parseFloat(p.getProperty("eq" + i, "0"));
+                  } catch (Exception ignored) {}
+                  try (var in = Files.newBufferedReader(config().resolveSibling("vizkomusic-playlists.properties"))) {
+                      Properties p = new Properties();
+                      p.load(in);
+                      for (String n : p.stringPropertyNames().stream().sorted().toList())
+                          playlists.put(n, new LinkedHashSet<>(Arrays.stream(p.getProperty(n).split("/"))
+                                  .filter(x -> !x.isEmpty()).toList()));
+                  } catch (Exception ignored) {}
+                  scan();
+              }
+
+              public void savePlaylists() {
+                  Properties p = new Properties();
+                  playlists.forEach((n, v) -> p.setProperty(n, String.join("/", v)));
+                  try {
+                      Files.createDirectories(config().getParent());
+                      try (var out = Files.newBufferedWriter(config().resolveSibling("vizkomusic-playlists.properties"))) {
+                          p.store(out, null);
+                      }
+                  } catch (IOException ignored) {}
+              }
+
+              public void save() {
+                  Properties p = new Properties();
+                  p.setProperty("volume", "" + volume);
+                  p.setProperty("shuffle", "" + shuffle);
+                  p.setProperty("loop", "" + loop);
+                  p.setProperty("voiceOn", "" + voiceOn);
+                  p.setProperty("voiceVolume", "" + voiceVolume);
+                  p.setProperty("theme", "" + theme);
+                  p.setProperty("mode", "" + mode);
+                  p.setProperty("font", "" + fontId);
+                  p.setProperty("guiSize", "" + guiSize);
+                  p.setProperty("opacity", "" + opacity);
+                  p.setProperty("dim", "" + dim);
+                  p.setProperty("anim", "" + anim);
+                  p.setProperty("fav", String.join("/", favorites));
+                  for (int i = 0; i < 5; i++) p.setProperty("eq" + i, "" + eq[i]);
+                  try {
+                      Files.createDirectories(config().getParent());
+                      try (var out = Files.newOutputStream(config())) { p.store(out, null); }
+                  } catch (IOException ignored) {}
+              }
+
+              public void play(Path p) {
+                  if (current != null) history.push(current);
+                  stopRequest = false; paused = false; startAt = 0; position = 0; request = p;
+              }
+              public boolean isFavorite(Path p) { return favorites.contains(p.getFileName().toString()); }
+              public void toggleFavorite(Path p) {
+                  String n = p.getFileName().toString();
+                  if (!favorites.remove(n)) favorites.add(n);
+                  save();
+              }
+              public void seek(float sec) {
+                  Path c = current;
+                  if (c != null) { startAt = sec; position = sec; request = c; }
+              }
+              private static float seconds(Header h) {
+                  int n = h.layer() == 1 ? 384 : (h.layer() == 3 && h.version() != Header.MPEG1) ? 576 : 1152;
+                  return n / (float) h.frequency();
+              }
+              public void stopMusic() { stopRequest = true; request = null; }
+              public void toggle() {
+                  if (current != null) paused = !paused;
+                  else if (!songs.isEmpty()) play(songs.get(0));
+              }
+              public void next() { Path n = pick(true); if (n != null) play(n); }
+              public void previous() {
+                  Path p = history.poll();
+                  if (p != null) { stopRequest = false; paused = false; startAt = 0; request = p; }
+              }
+
+              private Path pick(boolean manual) {
+                  List<Path> list = songs;
+                  Set<String> pl = playlist == null ? null : playlists.get(playlist);
+                  if (pl != null) {
+                      List<Path> only = list.stream().filter(x -> pl.contains(x.getFileName().toString())).toList();
+                      if (!only.isEmpty()) list = only;
+                  }
+                  if (favOnly) {
+                      List<Path> fav = list.stream().filter(this::isFavorite).toList();
+                      if (!fav.isEmpty()) list = fav;
+                  }
+                  if (list.isEmpty()) return null;
+                  if (shuffle) {
+                      Path n = list.get(random.nextInt(list.size()));
+                      while (list.size() > 1 && n.equals(current)) n = list.get(random.nextInt(list.size()));
+                      return n;
+                  }
+                  int i = list.indexOf(current) + 1;
+                  if (i >= list.size()) return (loop == 1 || manual) ? list.get(0) : null;
+                  return list.get(i);
+              }
+
+              @Override
+              public void run() {
+                  while (true) {
+                      try {
+                          if (stopRequest) { stopRequest = false; current = null; }
+                          if (request != null) { Path p = request; request = null; stream(p); }
+                          else Thread.sleep(50);
+                      } catch (Throwable t) {
+                          error = "Gagal play: " + t.getClass().getSimpleName();
+                          current = null;
+                          release();
+                      }
+                  }
+              }
+
+              private boolean interrupted_() { return stopRequest || request != null; }
+
+              private void stream(Path path) throws Exception {
+                  current = path; error = "";
+                  voiceQueue.clear(); frameFill = 0; resamplePos = 0;
+                  for (float[] a : z) Arrays.fill(a, 0);
+                  release();
+                  source = AL10.alGenSources();
+                  buffers = new int[6];
+                  AL10.alGenBuffers(buffers);
+                  AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
+                  Deque<Integer> free = new ArrayDeque<>();
+                  for (int b : buffers) free.add(b);
+
+                  float total = 0;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+                      Bitstream bits = new Bitstream(in);
+                      Header h;
+                      while ((h = bits.readFrame()) != null) { total += seconds(h); bits.closeFrame(); }
+                  }
+                  duration = total;
+                  durationOf = path;
+                  float played = startAt;
+                  startAt = 0;
+                  position = played;
+                  Map<Integer, Float> lengths = new HashMap<>();
+
+                  boolean ended = false;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+                      Bitstream bits = new Bitstream(in);
+                      Decoder decoder = new Decoder();
+                      float skipped = 0;
+                      while (skipped < played) {
+                          Header h = bits.readFrame();
+                          if (h == null) break;
+                          skipped += seconds(h);
+                          bits.closeFrame();
+                      }
+                      while (!interrupted_()) {
+                          // sound engine direload: ulang lagu ini
+                          if (!AL10.alIsSource(source)) { startAt = position; request = path; return; }
+                          AL10.alSourcef(source, AL10.AL_GAIN, volume);
+                          if (paused) {
+                              AL10.alSourcePause(source);
+                              Thread.sleep(50);
+                              continue;
+                          }
+                          int done = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
+                          while (done-- > 0) {
+                              int b = AL10.alSourceUnqueueBuffers(source);
+                              played += lengths.getOrDefault(b, 0f);
+                              free.add(b);
+                          }
+                          position = played + AL10.alGetSourcef(source, org.lwjgl.openal.AL11.AL_SEC_OFFSET);
+
+                          while (!ended && !free.isEmpty()) {
+                              ShortArray pcm = new ShortArray();
+                              int rate = 44100, channels = 2;
+                              for (int f = 0; f < 4; f++) {
+                                  Header h = bits.readFrame();
+                                  if (h == null) { ended = true; break; }
+                                  SampleBuffer s = (SampleBuffer) decoder.decodeFrame(h, bits);
+                                  rate = s.getSampleFrequency();
+                                  channels = s.getChannelCount();
+                                  pcm.add(s.getBuffer(), s.getBufferLength());
+                                  bits.closeFrame();
+                              }
+                              if (pcm.size == 0) break;
+                              analyze(pcm, rate, channels, skipped);
+                                  skipped += pcm.size / (float) (channels * rate);
+                                  equalize(pcm, rate, channels);
+                              feedVoice(pcm, rate, channels);
+                              ShortBuffer nb = MemoryUtil.memAllocShort(pcm.size);
+                              nb.put(pcm.data, 0, pcm.size).flip();
+                              int buf = free.poll();
+                              AL10.alBufferData(buf, channels == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16, nb, rate);
+                              MemoryUtil.memFree(nb);
+                              lengths.put(buf, pcm.size / (float) (channels * rate));
+                              AL10.alSourceQueueBuffers(source, buf);
+                          }
+
+                          int queued = AL10.alGetSourcei(source, AL10.AL_BUFFERS_QUEUED);
+                          if (ended && queued == 0) break;
+                          if (queued > 0 && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING)
+                              AL10.alSourcePlay(source);
+                          Thread.sleep(15);
+                      }
+                  }
+                  release();
+                  if (!interrupted_()) {
+                      Path n = loop == 2 ? path : pick(false);
+                      if (n == null) current = null;
+                      else { if (!n.equals(path)) history.push(path); request = n; }
+                  }
+              }
+
+              private void release() {
+                  if (buffers == null) return;
+                  if (AL10.alIsSource(source)) {
+                      AL10.alSourceStop(source);
+                      AL10.alSourcei(source, AL10.AL_BUFFER, 0);
+                      AL10.alDeleteSources(source);
+                      AL10.alDeleteBuffers(buffers);
+                  }
+                  buffers = null;
+              }
+
+              // ubah ke 48 kHz mono, potong jadi frame 20 ms
+              private void feedVoice(ShortArray pcm, int rate, int channels) {
+                  if (!voiceOn) { voiceQueue.clear(); frameFill = 0; return; }
+                  int samples = pcm.size / channels;
+                  double step = rate / 48000.0;
+                  for (; resamplePos < samples; resamplePos += step) {
+                      int i = (int) resamplePos * channels;
+                      frame[frameFill++] = channels == 1 ? pcm.data[i] : (short) ((pcm.data[i] + pcm.data[i + 1]) / 2);
+                      if (frameFill == 960) {
+                          if (voiceQueue.remainingCapacity() == 0) voiceQueue.poll();
+                          voiceQueue.offer(frame.clone());
+                          frameFill = 0;
+                      }
+                  }
+                  resamplePos -= samples;
+              }
+
+              // kanal tengah, kira-kira 300-3000 Hz: tempat vokal biasanya berada
+              private void analyze(ShortArray pcm, int rate, int channels, float start) {
+                  if (!current.equals(analyzed)) { Arrays.fill(vocal, -1); average = 0; analyzed = current; }
+                  float a = (float) (1 - Math.exp(-2 * Math.PI * 3000 / rate));
+                  float b = (float) (1 - Math.exp(-2 * Math.PI * 300 / rate));
+                  int window = rate / 20, count = 0, frames = pcm.size / channels;
+                  float sum = 0;
+                  for (int f = 0; f < frames; f++) {
+                      int i = f * channels;
+                      float mid = channels == 1 ? pcm.data[i] : (pcm.data[i] + pcm.data[i + 1]) / 2f;
+                      low += a * (mid - low);
+                      high += b * (low - high);
+                      sum += Math.abs(low - high);
+                      if (++count == window || f == frames - 1) {
+                          int slot = (int) ((start + f / (float) rate) * 20);
+                          float level = sum / count;
+                          average = average == 0 ? level : average + (level - average) * 0.01f;
+                          if (slot >= 0 && slot < vocal.length) vocal[slot] = level / Math.max(1f, average);
+                          sum = 0;
+                          count = 0;
+                      }
+                  }
+              }
+
+              // berapa detik yang terdengar ada suara di rentang ini
+              public float voiced(float from, float to) {
+                  float total = 0;
+                  for (int i = Math.max(0, (int) (from * 20)); i < Math.min(vocal.length, (int) (to * 20)); i++)
+                      total += vocal[i] < 0 || vocal[i] > 0.7f ? 0.05f : 0.008f;
+                  return total;
+              }
+
+              private void equalize(ShortArray pcm, int rate, int channels) {
+                  for (int band = 0; band < 5; band++) {
+                      float db = eq[band];
+                      if (db == 0 || FREQ[band] >= rate / 2) continue;
+                      double a = Math.pow(10, db / 40.0);
+                      double w = 2 * Math.PI * FREQ[band] / rate;
+                      double alpha = Math.sin(w) / 2.0;
+                      double a0 = 1 + alpha / a;
+                      float b0 = (float) ((1 + alpha * a) / a0);
+                      float b1 = (float) (-2 * Math.cos(w) / a0);
+                      float b2 = (float) ((1 - alpha * a) / a0);
+                      float a2 = (float) ((1 - alpha / a) / a0);
+                      for (int c = 0; c < channels; c++) {
+                          float z1 = z[c][band * 2], z2 = z[c][band * 2 + 1];
+                          for (int i = c; i < pcm.size; i += channels) {
+                              float x = pcm.data[i];
+                              float y = b0 * x + z1;
+                              z1 = b1 * (x - y) + z2;
+                              z2 = b2 * x - a2 * y;
+                              pcm.data[i] = (short) Math.max(-32768, Math.min(32767, y));
+                          }
+                          z[c][band * 2] = z1;
+                          z[c][band * 2 + 1] = z2;
+                      }
+                  }
+              }
+
+              private static class ShortArray {
+                  short[] data = new short[16384];
+                  int size;
+                  void add(short[] src, int n) {
+                      if (size + n > data.length) data = Arrays.copyOf(data, (size + n) * 2);
+                      System.arraycopy(src, 0, data, size, n);
+                      size += n;
+                  }
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/MusicScreen.java')"
+          cat > 'src/main/java/vizko/music/MusicScreen.java' <<'VZEOF'
+          package vizko.music;
+
+          import net.minecraft.Util;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.KeyEvent;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.FontDescription;
+          import net.minecraft.network.chat.Style;
+          import net.minecraft.resources.ResourceLocation;
+
+          import java.nio.file.Path;
+          import java.util.*;
+          import java.util.function.DoubleConsumer;
+
+          public class MusicScreen extends Screen {
+              private static final int W = 240, H = 220, ROW = 20;
+              private static int SURFACE = 0xEE141218, CONTAINER = 0xFF2B2930, PRIMARY = 0xFFD0BCFF,
+                      ON_PRIMARY = 0xFF381E72, TONAL = 0xFF4A4458, TEXT = 0xFFE6E0E9, SUB = 0xFFCAC4D0;
+              private static final String[] TABS = {"Player", "Musik", "Fav", "EQ", "Voice", "Playlist"};
+
+              private static final String[] FONTS = {"ui", "inter", "lato", "ubuntu", "default"};
+              private static final String[] FONT_NAMES = {"Poppins", "Inter", "Lato", "Ubuntu", "Pixel"};
+              private static final int[] DARK_ACCENT = {0xFFD0BCFF, 0xFFA8C7FA, 0xFF9CD67E, 0xFFFFB4AB, 0xFFFFB0CD};
+              private static final int[] LIGHT_ACCENT = {0xFF6750A4, 0xFF0B57D0, 0xFF386A20, 0xFFB3261E, 0xFFB0265A};
+              private static Style UI = Style.EMPTY;
+              private final Map<String, Float> switches = new HashMap<>();
+              private float sizePreview = -1;
+
+              private static int mix(int a, int b, float t) {
+                  int out = 0;
+                  for (int sh = 0; sh < 32; sh += 8) {
+                      int x = a >>> sh & 255, y = b >>> sh & 255;
+                      out |= Math.round(x + (y - x) * t) << sh;
+                  }
+                  return out;
+              }
+
+              private void applyTheme() {
+                  boolean light = p.mode == 2;
+                  PRIMARY = (light ? LIGHT_ACCENT : DARK_ACCENT)[Math.floorMod(p.theme, 5)];
+                  int base = light ? 0xFFFEF7FF : p.mode == 1 ? 0xFF000000 : 0xFF141218;
+                  SURFACE = (Math.round(p.opacity * 255) << 24) | (base & 0xFFFFFF);
+                  CONTAINER = mix(base, PRIMARY, light ? 0.08f : 0.11f);
+                  TONAL = mix(base, PRIMARY, light ? 0.22f : 0.3f);
+                  TEXT = light ? 0xFF1D1B20 : 0xFFE6E0E9;
+                  SUB = light ? 0xFF49454F : 0xFFCAC4D0;
+                  ON_PRIMARY = light ? 0xFFFFFFFF : mix(PRIMARY, 0xFF000000, 0.75f);
+                  UI = Style.EMPTY.withFont(new FontDescription.Resource(Math.floorMod(p.fontId, 5) == 4
+                          ? ResourceLocation.withDefaultNamespace("default")
+                          : ResourceLocation.fromNamespaceAndPath("vizkomusic", FONTS[Math.floorMod(p.fontId, 5)])));
+                  float fit = Math.min(width / (W + 8f), height / (H + 8f));
+                  scale = Math.min(fit, p.guiSize);
+                  left = (int) ((width / scale - W) / 2);
+                  top = (int) ((height / scale - H) / 2);
+              }
+
+              // saklar Material 3 beranimasi
+              private void toggle(GuiGraphics g, String id, int x, int y, boolean on) {
+                  float goal = on ? 1 : 0, k = switches.getOrDefault(id, goal);
+                  k += (goal - k) * (p.anim ? 1 - (float) Math.exp(-frame * 14) : 1);
+                  switches.put(id, k);
+                  round(g, x, y, 36, 20, 10, mix(TONAL, PRIMARY, k));
+                  int d = Math.round(12 + 4 * k);
+                  round(g, Math.round(x + 4 + 14 * k), y + (20 - d) / 2, d, d, d / 2, mix(SUB, ON_PRIMARY, k));
+              }
+
+              private void settingsPage(GuiGraphics g) {
+                  text(g, "Tema", 14, 29, SUB);
+                  for (int i = 0; i < 5; i++) {
+                      int n = i, x = 80 + i * 22;
+                      if (p.theme == i) round(g, x - 2, 23, 20, 20, 10, TEXT);
+                      round(g, x, 25, 16, 16, 8, (p.mode == 2 ? LIGHT_ACCENT : DARK_ACCENT)[i]);
+                      hits.add(new Hit(x, 25, 16, 16, () -> p.theme = n));
+                  }
+                  text(g, "Mode", 14, 49, SUB);
+                  String[] modes = {"Gelap", "AMOLED", "Terang"};
+                  for (int i = 0; i < 3; i++) {
+                      int n = i;
+                      button(g, modes[i], 80 + i * 51, 45, 49, 16, p.mode == i, () -> p.mode = n);
+                  }
+                  text(g, "Font", 14, 67, SUB);
+                  for (int i = 0; i < 5; i++) {
+                      int n = i;
+                      button(g, FONT_NAMES[i], 8 + i * 45, 78, 43, 16, p.fontId == i, () -> p.fontId = n);
+                  }
+                  float size = sizePreview >= 0 ? sizePreview : p.guiSize;
+                  text(g, "GUI " + Math.round(size * 100) + "%", 14, 101, SUB);
+                  slider(g, "size", 90, 100, 134, (size - 0.6f) / 0.9f, v -> sizePreview = 0.6f + (float) v * 0.9f,
+                          () -> { if (sizePreview >= 0) p.guiSize = sizePreview; sizePreview = -1; });
+                  text(g, "Panel " + Math.round(p.opacity * 100) + "%", 14, 119, SUB);
+                  slider(g, "opacity", 90, 118, 134, (p.opacity - 0.4f) / 0.6f,
+                          v -> p.opacity = 0.4f + (float) v * 0.6f, () -> {});
+                  text(g, "Latar " + Math.round(p.dim * 100) + "%", 14, 137, SUB);
+                  slider(g, "dim", 90, 136, 134, p.dim / 0.8f, v -> p.dim = (float) v * 0.8f, () -> {});
+                  text(g, "Animasi halus", 14, 156, SUB);
+                  toggle(g, "anim", 188, 150, p.anim);
+                  hits.add(new Hit(8, 150, W - 16, 20, () -> p.anim = !p.anim));
+                  button(g, "Reset", 90, 171, 60, 15, false, () -> {
+                      p.theme = p.mode = p.fontId = 0;
+                      p.guiSize = 1f;
+                      p.opacity = 0.93f;
+                      p.dim = 0.4f;
+                      p.anim = true;
+                  });
+              }
+
+              private static Component ui(String s) { return Component.literal(s).withStyle(UI); }
+              private int width(String s) { return font.width(ui(s)); }
+
+              private record Hit(int x, int y, int w, int h, Runnable action) {}
+              private record Drag(int x, int w, DoubleConsumer move, Runnable end) {}
+
+              private final Screen parent;
+              private final Player p = Player.INSTANCE;
+              private final List<Hit> hits = new ArrayList<>();
+              private final Map<String, Drag> sliders = new HashMap<>();
+              private final Map<String, int[]> sliderBounds = new HashMap<>();
+              private Drag drag;
+              private static int tab;
+              private int oldTab, left, top;
+              private final float[] scroll = new float[5], target = new float[5];
+              private float lyricShift;
+              private long manualUntil, lineAt;
+              private int lastLine = -1;
+              private int view;
+              private String open, newName = "", pickName = "";
+              private boolean nameFocus, confirmDelete;
+              private long viewAt, pickAt;
+              private float velocity, frame;
+              private long lastFrame = System.nanoTime(), searchAt, popAt, flyAt;
+              private boolean searching, focused;
+              private String query = "", popName = "";
+              private int flyX, flyY;
+              private long switched, opened;
+              private float scale = 1, seekPreview = -1, indicator = -1;
+              private double pressY, dragY;
+              private boolean listPress, listMoved;
+
+              public MusicScreen(Screen parent) {
+                  super(Component.literal("Vizko Music"));
+                  this.parent = parent;
+                  opened = System.nanoTime();
+              }
+
+              @Override
+              protected void init() {
+                  p.scan();
+                  scale = Math.min(1f, Math.min(width / (W + 8f), height / (H + 8f)));
+                  left = (int) ((width / scale - W) / 2);
+                  top = (int) ((height / scale - H) / 2);
+              }
+
+              @Override
+              public void renderBackground(GuiGraphics g, int mx, int my, float dt) {
+                  if (minecraft.level == null) {
+                      // di main menu: tampilkan panorama dan menu di belakang
+                      renderPanorama(g, dt);
+                      if (parent != null) parent.render(g, -1, -1, dt);
+                      g.nextStratum();
+                  }
+                  g.fill(0, 0, width, height, Math.round(p.dim * 255) << 24);
+              }
+
+              private static float ease(long since, float ms) {
+                  float t = Math.min(1f, (System.nanoTime() - since) / 1_000_000f / ms);
+                  return 1 - (1 - t) * (1 - t) * (1 - t);
+              }
+
+              // kotak rounded, koordinat relatif panel
+              private void round(GuiGraphics g, int x, int y, int w, int h, int r, int color) {
+                  x += left; y += top;
+                  r = Math.min(r, Math.min(w, h) / 2);
+                  g.fill(x, y + r, x + w, y + h - r, color);
+                  for (int i = 0; i < r; i++) {
+                      double d = r - i - 0.5;
+                      int in = r - (int) Math.round(Math.sqrt(r * r - d * d));
+                      g.fill(x + in, y + i, x + w - in, y + i + 1, color);
+                      g.fill(x + in, y + h - i - 1, x + w - in, y + h - i, color);
+                  }
+              }
+
+              private void text(GuiGraphics g, String s, int x, int y, int color) {
+                  g.drawString(font, ui(s), left + x, top + y, color, false);
+              }
+
+              private void center(GuiGraphics g, String s, int x, int y, int color) {
+                  text(g, s, x - width(s) / 2, y, color);
+              }
+
+              private String fit(String s, int w) { while (!s.isEmpty() && width(s) > w) s = s.substring(0, s.length() - 1);
+                  return s; }
+
+              private static String name(Path path) {
+                  String n = path.getFileName().toString();
+                  return n.substring(0, n.length() - 4);
+              }
+
+              private static String time(float s) {
+                  return (int) s / 60 + ":" + String.format("%02d", (int) s % 60);
+              }
+
+              private void button(GuiGraphics g, String s, int x, int y, int w, int h, boolean filled, Runnable r) {
+                  round(g, x, y, w, h, h / 2, filled ? PRIMARY : TONAL);
+                  center(g, s, x + w / 2, y + (h - 8) / 2, filled ? ON_PRIMARY : TEXT);
+                  hits.add(new Hit(x, y, w, h, r));
+              }
+
+              private void slider(GuiGraphics g, String id, int x, int y, int w, float v, DoubleConsumer move, Runnable end) {
+                  v = Math.max(0, Math.min(1, v));
+                  int knob = x + (int) (v * w);
+                  round(g, x, y + 3, w, 4, 2, TONAL);
+                  if (knob - x >= 4) round(g, x, y + 3, knob - x, 4, 2, PRIMARY);
+                  round(g, knob - 2, y - 1, 5, 12, 2, PRIMARY);
+                  sliders.put(id, new Drag(x, w, move, end));
+                  sliderBounds.put(id, new int[]{x - 6, y - 4, w + 12, 18});
+              }
+
+              private void page(GuiGraphics g, int which) {
+                  if (which == 0) playerPage(g);
+                  else if (which == 1 || which == 2) listPage(g, which);
+                  else if (which == 3) eqPage(g);
+                  else if (which == 4) voicePage(g);
+                  else if (which == 5) playlistPage(g);
+                  else if (which == 7) lyricsPage(g);
+                  else if (which == 8) settingsPage(g);
+                  else creditPage(g);
+              }
+
+              private void playerPage(GuiGraphics g) {
+                  Path c = p.current;
+                  round(g, 90, 24, 60, 60, 14, TONAL);
+                  g.pose().pushMatrix();
+                  g.pose().translate(left + 120, top + 54);
+                  g.pose().scale(3, 3);
+                  g.drawString(font, ui("\u266B"), -width("\u266B") / 2, -4, PRIMARY, false);
+                  g.pose().popMatrix();
+                  String title = !p.error.isEmpty() ? p.error : c == null ? "Belum ada lagu diputar" : name(c);
+                  center(g, fit(title, W - 24), 120, 90, TEXT);
+
+                  float dur = c == null ? 0 : p.duration;
+                  float pos = c == null ? 0 : seekPreview >= 0 ? seekPreview * dur : p.position;
+                  slider(g, "seek", 14, 103, W - 28, dur > 0 ? pos / dur : 0,
+                          v -> seekPreview = (float) v,
+                          () -> { if (seekPreview >= 0 && p.duration > 0) p.seek(seekPreview * p.duration); seekPreview = -1; });
+                  text(g, time(pos), 14, 116, SUB);
+                  String end = time(dur);
+                  text(g, end, W - 14 - width(end), 116, SUB);
+
+                  button(g, "Acak", 8, 131, 36, 20, p.shuffle, () -> p.shuffle = !p.shuffle);
+                  button(g, "Stop", 48, 131, 28, 20, false, p::stopMusic);
+                  button(g, "<<", 80, 131, 26, 20, false, p::previous);
+                  button(g, c == null || p.paused ? "Play" : "Pause", 110, 127, 44, 28, true, p::toggle);
+                  button(g, ">>", 158, 131, 26, 20, false, p::next);
+                  button(g, new String[]{"Loop", "Semua", "Satu"}[p.loop], 188, 131, 44, 20, p.loop != 0,
+                          () -> p.loop = (p.loop + 1) % 3);
+
+                  text(g, "Vol " + Math.round(p.volume * 100) + "%", 14, 170, SUB);
+                  slider(g, "vol", 66, 169, W - 80, p.volume, v -> p.volume = (float) v, () -> {});
+              }
+
+              private List<Path> visible(int which) {
+                  String q = query.toLowerCase();
+                  return p.songs.stream()
+                          .filter(x -> which == 2 ? p.isFavorite(x) : q.isEmpty() || name(x).toLowerCase().contains(q))
+                          .toList();
+              }
+
+              private void star(GuiGraphics g, float cx, float cy, float size, boolean on) {
+                  String c = on ? "\u2605" : "\u2606";
+                  g.pose().pushMatrix();
+                  g.pose().translate(left + cx, top + cy);
+                  g.pose().scale(size, size);
+                  g.drawString(font, ui(c), -width(c) / 2, -4, on ? 0xFFFFD54F : SUB, false);
+                  g.pose().popMatrix();
+              }
+
+              private void listPage(GuiGraphics g, int which) {
+                  List<Path> songs = visible(which);
+                  if (which == 1) {
+                      float t = searching ? ease(searchAt, 280) : 1 - ease(searchAt, 280);
+                      if (t < 0.99f) {
+                          text(g, songs.size() + " lagu", 10, 28, SUB);
+                          button(g, "Refresh", 122, 24, 54, 16, false, p::scan);
+                          button(g, "Folder", 180, 24, 52, 16, false, () -> Util.getPlatform().openPath(p.folder()));
+                      }
+                      int w = 46 + (int) (178 * t), x = 72 - (int) (64 * t);
+                      if (t > 0.01f) hits.removeIf(h -> h.y() == 24 && h.x() >= 122);
+                      round(g, x, 24, w, 16, 8, TONAL);
+                      if (searching) {
+                          String cursor = focused && System.currentTimeMillis() / 500 % 2 == 0 ? "_" : "";
+                          String shown = query.isEmpty() ? "Ketik judul..." : query;
+                          while (width(shown) > w - 32) shown = shown.substring(1);
+                          text(g, shown + cursor, x + 10, 28, query.isEmpty() ? SUB : TEXT);
+                          center(g, "x", x + w - 10, 28, TEXT);
+                          hits.add(new Hit(x + w - 20, 24, 20, 16, () -> {
+                              searching = false; focused = false; query = ""; searchAt = System.nanoTime();
+                              target[1] = 0;
+                          }));
+                          hits.add(new Hit(x, 24, w - 20, 16, () -> focused = true));
+                      } else {
+                          center(g, "Cari", x + w / 2, 28, TEXT);
+                          hits.add(new Hit(x, 24, w, 16, () -> {
+                              searching = true; focused = true; searchAt = System.nanoTime();
+                          }));
+                      }
+                  } else text(g, songs.size() + " lagu favorit", 10, 28, SUB);
+
+                  float max = Math.max(0, songs.size() * ROW - 141);
+                  float off = smooth(which, max);
+
+                  if (songs.isEmpty()) center(g, which == 2 ? "Tap bintang di daftar Musik"
+                          : query.isEmpty() ? "Taruh file .mp3 di folder 'music'" : "Tidak ketemu", 120, 95, SUB);
+
+                  g.enableScissor(left, top + 45, left + W, top + 186);
+                  g.pose().pushMatrix();
+                  g.pose().translate(0, -(off - (int) off));
+                  for (int i = Math.max(0, (int) off / ROW); i < songs.size(); i++) {
+                      Path s = songs.get(i);
+                      int y = 45 + i * ROW - (int) off;
+                      if (y >= 186) break;
+                      boolean on = s.equals(p.current), fav = p.isFavorite(s);
+                      round(g, 8, y, W - 20, 18, 6, on ? TONAL : CONTAINER);
+                      text(g, fit(name(s), W - 56), 15, y + 5, on ? PRIMARY : TEXT);
+                      float t = s.getFileName().toString().equals(popName) ? ease(popAt, 400) : 1;
+                      star(g, W - 24, y + 9, 1.2f + (float) Math.sin(t * Math.PI) * 0.9f, fav);
+                      hits.add(new Hit(W - 36, y, 24, 18, () -> {
+                          popName = s.getFileName().toString();
+                          popAt = System.nanoTime();
+                          if (!fav) { flyX = W - 24; flyY = y + 9; flyAt = popAt; }
+                          p.toggleFavorite(s);
+                      }));
+                      hits.add(new Hit(8, y, W - 44, 18, () -> { p.favOnly = which == 2; p.playlist = null; p.play(s); }));
+                  }
+                  g.pose().popMatrix();
+                  g.disableScissor();
+                  if (max > 0) {
+                      int bar = Math.max(14, (int) (141 * 141 / (max + 141)));
+                      round(g, W - 8, 45 + (int) ((141 - bar) * Math.max(0, Math.min(max, off)) / max), 3, bar, 1, PRIMARY);
+                  }
+              }
+
+              private float smooth(int i, float max) {
+                  target[i] = Math.max(-70, Math.min(max + 70, target[i]));
+                  float edge = Math.max(0, Math.min(max, target[i]));
+                  if (listPress && listIndex() == i) {
+                      scroll[i] = edge + (target[i] - edge) * 0.4f;
+                  } else {
+                      target[i] += (edge - target[i]) * (1 - (float) Math.exp(-frame * 9));
+                      scroll[i] += (target[i] - scroll[i]) * (1 - (float) Math.exp(-frame * 16));
+                  }
+                  return scroll[i];
+              }
+
+              private int listIndex() { return tab == 5 ? 3 : tab == 7 ? 4 : tab; }
+
+              private float clock;
+              private Path shiftFor;
+
+              private Component bold(String s) { return Component.literal(s).withStyle(UI.withBold(true)); }
+
+              // jumlah huruf yang sudah dinyanyikan
+              private float sung(List<Lyrics.Line> lines, int i, float now) {
+                  var line = lines.get(i);
+                  int len = line.text().length();
+                  float next = i + 1 < lines.size() ? lines.get(i + 1).time() : p.duration;
+                  // tanpa timing per kata: perkirakan lama nyanyi dari panjang baris
+                  float dur = Math.max(0.3f, Math.min(next - line.time(), 0.09f * len + 0.8f));
+                  float time = line.time(), at = 0;
+                  for (float[] m : line.marks()) {
+                      if (now < m[1]) return at + (m[0] - at) * Math.max(0, Math.min(1, (now - time) / Math.max(0.01f, m[1] - time)));
+                      at = m[0];
+                      time = m[1];
+                  }
+                  if (!line.marks().isEmpty()) dur = Math.max(0.3f, Math.min(next - time, 0.6f));
+                  float part = (now - time) / dur;
+                      if (line.marks().isEmpty()) {
+                          // tahan saat vokal diam, tapi tetap selesai sebelum baris berikutnya
+                          part = Math.max(p.voiced(time, now) / dur, (now - time) / Math.max(dur, next - time));
+                      }
+                      return at + (len - at) * Math.max(0, Math.min(1, part));
+              }
+
+              private void lyricsPage(GuiGraphics g) {
+                  Lyrics.update();
+                  var lines = Lyrics.lines;
+                  if (lines.isEmpty()) {
+                      center(g, Lyrics.status, 120, 90, SUB);
+                      button(g, "Cari lagi", 85, 108, 70, 18, false, Lyrics::retry);
+                      return;
+                  }
+                  // jam halus supaya sapuan tidak patah-patah
+                  if (!p.paused) clock += frame;
+                  if (Math.abs(p.position - clock) > 0.35f) clock = p.position;
+                  else clock += (p.position - clock) * 0.08f;
+                  if (!java.util.Objects.equals(shiftFor, p.current)) { shiftFor = p.current; lyricShift = 0; }
+                  float shift = AutoSync.offset + lyricShift;
+                  float now = clock + shift;
+                  int active = -1;
+                  if (Lyrics.synced)
+                      for (int i = 0; i < lines.size() && lines.get(i).time() <= now; i++) active = i;
+
+                  float size = 1.3f;
+                  List<String> rows = new ArrayList<>();
+                  List<int[]> info = new ArrayList<>(); // {baris, huruf awal}
+                  List<Float> ys = new ArrayList<>();
+                  float height = 0, want = 0;
+                  for (int i = 0; i < lines.size(); i++) {
+                      if (i == active) want = height - 34;
+                      String full = lines.get(i).text();
+                      int from = 0;
+                      for (var part : font.getSplitter().splitLines(full, (int) ((W - 32) / size), UI.withBold(true))) {
+                          String row = part.getString();
+                          int start = Math.max(from, full.indexOf(row, from));
+                          from = start + row.length();
+                          rows.add(row);
+                          info.add(new int[]{i, start});
+                          ys.add(height);
+                          height += 14;
+                      }
+                      height += 10;
+                  }
+                  if (!listPress && System.currentTimeMillis() > manualUntil) {
+                      float goal = Lyrics.synced ? want : p.duration > 0 ? (height - 100) * now / p.duration : 0;
+                      target[4] += (Math.max(0, goal) - target[4]) * (1 - (float) Math.exp(-frame * 5));
+                  }
+                  float off = smooth(4, Math.max(0, height - 80));
+
+                  g.enableScissor(left, top + 24, left + W, top + 168);
+                  for (int i = 0; i < rows.size(); i++) {
+                      float y = 36 + ys.get(i) - off;
+                      if (y < 14 || y > 170) continue;
+                      int line = info.get(i)[0], start = info.get(i)[1];
+                      String row = rows.get(i);
+                      // memudar di tepi atas dan bawah
+                      float fade = Math.max(0, Math.min(1, Math.min(y - 18, 164 - y) / 26f));
+                      int alpha = (int) (fade * (!Lyrics.synced ? 230 : line < active ? 70 : 110));
+                      boolean dots = row.equals("...");
+                      if (dots) {
+                          float from = lines.get(line).time();
+                          float to = line + 1 < lines.size() ? lines.get(line + 1).time() : p.duration;
+                          float done = line == active ? (now - from) / Math.max(0.1f, to - from) * 3 : 0;
+                          for (int n = 0; n < 3; n++) {
+                              float lit = Math.max(0, Math.min(1, done - n));
+                              float beat = line == active ? (float) Math.max(0, Math.sin(now * 4 - n * 0.8)) : 0;
+                              int r = 6 + Math.round(beat * 2);
+                              int shade = (int) (fade * (70 + 185 * lit));
+                              if (shade > 8) round(g, 16 + n * 13 - r / 2, (int) y - r / 2, r, r, r / 2,
+                                      (TEXT & 0xFFFFFF) | shade << 24);
+                          }
+                      }
+                      g.pose().pushMatrix();
+                      g.pose().translate(left + 14, top + y);
+                      g.pose().scale(size, size);
+                      if (!dots && alpha > 8) g.drawString(font, bold(row), 0, -4, (TEXT & 0xFFFFFF) | alpha << 24, false);
+                      if (!dots && line == active && fade > 0.05f) {
+                          float chars = Math.max(0, Math.min(row.length(), sung(lines, line, now) - start));
+                          int k = (int) chars;
+                          float w = font.width(bold(row.substring(0, k)));
+                          if (k < row.length()) w += (font.width(bold(row.substring(0, k + 1))) - w) * (chars - k);
+                          g.enableScissor(0, -8, Math.round(w), 9);
+                          g.drawString(font, bold(row), 0, -4, (TEXT & 0xFFFFFF) | (int) (fade * 255) << 24, false);
+                          g.disableScissor();
+                      }
+                      g.pose().popMatrix();
+                      if (Lyrics.synced && y >= 28 && y < 160) {
+                          float time = lines.get(line).time();
+                          hits.add(new Hit(8, (int) y - 7, W - 16, 14, () -> {
+                              p.seek(Math.max(0, time - shift));
+                              manualUntil = 0;
+                          }));
+                      }
+                  }
+                  g.disableScissor();
+                  if (Lyrics.synced) {
+                      button(g, "-0.5s", 14, 171, 38, 14, false, () -> lyricShift -= 0.5f);
+                      button(g, "+0.5s", 188, 171, 38, 14, false, () -> lyricShift += 0.5f);
+                  }
+                  center(g, Lyrics.synced ? AutoSync.state + "  " + String.format("%+.1fs", shift) : Lyrics.source + ", tanpa timing",
+                          120, 174, SUB);
+              }
+
+              private void go(int v) {
+                  view = v;
+                  viewAt = System.nanoTime();
+                  confirmDelete = false;
+                  nameFocus = false;
+                  scroll[3] = target[3] = velocity = 0;
+              }
+
+              private void create() {
+                  String n = newName.trim();
+                  for (int i = 1; n.isEmpty() || p.playlists.containsKey(n); i++) n = "Playlist " + i;
+                  p.playlists.put(n, new LinkedHashSet<>());
+                  p.savePlaylists();
+                  newName = "";
+                  open = n;
+                  go(1);
+              }
+
+              private void playlistPage(GuiGraphics g) {
+                  var set = open == null ? null : p.playlists.get(open);
+                  if (view != 0 && set == null) view = 0;
+                  g.pose().pushMatrix();
+                  g.pose().translate((1 - ease(viewAt, 280)) * 60, 0);
+                  List<String> names = new ArrayList<>(p.playlists.keySet());
+                  List<Path> songs = view == 0 ? List.of() : view == 2 ? p.songs
+                          : p.songs.stream().filter(x -> set.contains(x.getFileName().toString())).toList();
+                  if (view == 0) {
+                      round(g, 8, 24, 172, 16, 8, TONAL);
+                      String shown = newName.isEmpty() ? "Nama playlist..." : newName;
+                      while (width(shown) > 154) shown = shown.substring(1);
+                      text(g, shown + (nameFocus ? "_" : ""), 16, 28, newName.isEmpty() ? SUB : TEXT);
+                      hits.add(new Hit(8, 24, 172, 16, () -> nameFocus = true));
+                      button(g, "Buat", 184, 24, 48, 16, true, this::create);
+                  } else {
+                      button(g, "<", 8, 24, 20, 16, false, () -> go(view == 2 ? 1 : 0));
+                      text(g, fit(view == 2 ? "Pilih lagu" : open, 130), 34, 28, TEXT);
+                      if (view == 2) button(g, "Selesai", 180, 24, 52, 16, true, () -> go(1));
+                      else button(g, confirmDelete ? "Yakin?" : "Hapus", 184, 24, 48, 16, false, () -> {
+                          if (!confirmDelete) { confirmDelete = true; return; }
+                          p.playlists.remove(open);
+                          if (open.equals(p.playlist)) p.playlist = null;
+                          p.savePlaylists();
+                          go(0);
+                      });
+                  }
+                  int count = view == 0 ? names.size() : songs.size();
+                  float off = smooth(3, Math.max(0, count * ROW - 141));
+                  if (view == 1) hits.add(new Hit(W - 36, 158, 26, 26, () -> go(2)));
+                  if (count == 0) center(g, view == 0 ? "Belum ada playlist"
+                          : view == 1 ? "Kosong, tekan +" : "Folder musik kosong", 120, 95, SUB);
+
+                  g.enableScissor(left, top + 45, left + W, top + 186);
+                  for (int i = Math.max(0, (int) off / ROW); i < count; i++) {
+                      int y = 45 + i * ROW - (int) off;
+                      if (y >= 186) break;
+                      round(g, 8, y, W - 20, 18, 6, CONTAINER);
+                      if (view == 0) {
+                          String n = names.get(i);
+                          text(g, fit(n, W - 80), 15, y + 5, TEXT);
+                          String c = p.playlists.get(n).size() + " lagu";
+                          text(g, c, W - 18 - width(c), y + 5, SUB);
+                          hits.add(new Hit(8, y, W - 20, 18, () -> { open = n; go(1); }));
+                          continue;
+                      }
+                      Path song = songs.get(i);
+                      String file = song.getFileName().toString();
+                      boolean on = view == 1 ? song.equals(p.current) : set.contains(file);
+                      text(g, fit(name(song), W - 56), 15, y + 5, on ? PRIMARY : TEXT);
+                      if (view == 1) {
+                          hits.add(new Hit(8, y, W - 20, 18, () -> {
+                              p.favOnly = false;
+                              p.playlist = open;
+                              p.play(song);
+                          }));
+                          continue;
+                      }
+                      float t = file.equals(pickName) ? ease(pickAt, 320) : 1;
+                      int grow = Math.round((float) Math.sin(t * Math.PI) * 3);
+                      round(g, W - 30 - grow, y + 3 - grow, 12 + grow * 2, 12 + grow * 2, 3, on ? PRIMARY : TONAL);
+                      if (on) center(g, "✔", W - 24, y + 5, ON_PRIMARY);
+                      hits.add(new Hit(8, y, W - 20, 18, () -> {
+                          if (!set.remove(file)) set.add(file);
+                          pickName = file;
+                          pickAt = System.nanoTime();
+                          p.savePlaylists();
+                      }));
+                  }
+                  g.disableScissor();
+                  if (view == 1) {
+                      int grow = Math.round((float) Math.sin(ease(viewAt, 450) * Math.PI) * 3);
+                      round(g, W - 36 - grow, 158 - grow, 26 + grow * 2, 26 + grow * 2, 9, PRIMARY);
+                      center(g, "+", W - 23, 167, ON_PRIMARY);
+                  }
+                  g.pose().popMatrix();
+              }
+
+              private void eqPage(GuiGraphics g) {
+                  for (int i = 0; i < 5; i++) {
+                      int band = i, y = 28 + i * 27;
+                      String hz = Player.FREQ[i] < 1000 ? Player.FREQ[i] + " Hz" : Player.FREQ[i] / 1000f + " kHz";
+                      text(g, hz, 10, y + 1, SUB);
+                      slider(g, "eq" + i, 62, y, 130, (p.eq[i] + 12) / 24f,
+                              v -> p.eq[band] = Math.round(v * 24 - 12), () -> {});
+                      text(g, (p.eq[i] > 0 ? "+" : "") + Math.round(p.eq[i]) + " dB", 201, y + 1, TEXT);
+                  }
+                  button(g, "Reset", 90, 166, 60, 18, false, () -> Arrays.fill(p.eq, 0f));
+              }
+
+              private void voicePage(GuiGraphics g) {
+                  boolean installed = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("voicechat");
+                  round(g, 12, 32, W - 24, 62, 12, CONTAINER);
+                  text(g, "Kirim ke voice chat", 22, 44, TEXT);
+                  text(g, !installed ? "Simple Voice Chat tidak ada"
+                          : p.voiceOn ? "Pemain lain bisa dengar" : "Cuma kamu yang dengar", 22, 74, SUB);
+                  toggle(g, "voice", 180, 38, p.voiceOn);
+                  hits.add(new Hit(12, 32, W - 24, 62, () -> {
+                      if (installed) { p.voiceOn = !p.voiceOn; if (!p.voiceOn) p.voiceQueue.clear(); p.save(); }
+                  }));
+                  text(g, "Volume ke pemain lain: " + Math.round(p.voiceVolume * 100) + "%", 14, 112, SUB);
+                  slider(g, "voice", 14, 130, W - 28, p.voiceVolume, v -> p.voiceVolume = (float) v, () -> {});
+                  center(g, "Tetap terkirim walau mic di-mute", 120, 160, SUB);
+              }
+
+              private void creditPage(GuiGraphics g) {
+                  round(g, 16, 32, W - 32, 140, 14, CONTAINER);
+                  center(g, "Vizko Music", 120, 48, PRIMARY);
+                  center(g, "Versi 1.10.0", 120, 62, SUB);
+                  center(g, "Dibuat oleh", 120, 88, SUB);
+                  center(g, "Vizko Vico", 120, 101, TEXT);
+                  center(g, "Dibantu Claude (Anthropic)", 120, 126, SUB);
+                  center(g, "Decoder MP3: JLayer, JavaZoom", 120, 141, SUB);
+                  center(g, "Lirik: LRCLIB, lyrics.ovh", 120, 155, SUB);
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mouseX, int mouseY, float dt) {
+                  long nowNs = System.nanoTime();
+                  frame = Math.min(0.1f, (nowNs - lastFrame) / 1e9f);
+                  lastFrame = nowNs;
+                  applyTheme();
+                  hits.clear();
+                  sliders.clear();
+                  sliderBounds.clear();
+                  g.pose().pushMatrix();
+                  g.pose().scale(scale, scale);
+                  g.pose().translate(0, (1 - ease(opened, 220)) * 24);
+
+                  round(g, 0, 0, W, H, 14, SURFACE);
+                  text(g, "Vizko Music", 12, 9, TEXT);
+                  button(g, "x", W - 24, 4, 18, 16, false, this::onClose);
+                  button(g, "\u2699", W - 68, 4, 18, 16, tab == 8, () -> {
+                      if (tab != 8) { oldTab = tab; tab = 8; switched = System.nanoTime(); }
+                  });
+                  button(g, "Lirik", W - 108, 4, 36, 16, tab == 7, () -> {
+                      if (tab != 7) { oldTab = tab; tab = 7; switched = System.nanoTime(); }
+                  });
+                  button(g, "i", W - 46, 4, 18, 16, tab == 6, () -> {
+                      if (tab != 6) { oldTab = tab; tab = 6; switched = System.nanoTime(); }
+                  });
+
+                  float t = p.anim ? ease(switched, 260) : 1;
+                  g.enableScissor(left, top + 22, left + W, top + 188);
+                  if (t < 1 && oldTab != tab) {
+                      int dir = tab > oldTab ? 1 : -1;
+                      g.pose().pushMatrix();
+                      g.pose().translate(-dir * W * t, 0);
+                      page(g, oldTab);
+                      g.pose().popMatrix();
+                      hits.removeIf(h -> h.y() >= 22);
+                      sliders.clear();
+                      sliderBounds.clear();
+                      g.pose().pushMatrix();
+                      g.pose().translate(dir * W * (1 - t), 0);
+                      page(g, tab);
+                      g.pose().popMatrix();
+                  } else page(g, tab);
+                  g.disableScissor();
+
+                  round(g, 6, 189, W - 12, 27, 10, CONTAINER);
+                  int slot = (W - 12) / 6;
+                  float target = 6 + tab * slot;
+                  if (indicator < 0) indicator = target;
+                  indicator += (target - indicator) * Math.min(1f, dt * 0.6f);
+                  if (tab < 6) round(g, Math.round(indicator), 193, slot, 19, 9, TONAL);
+                  for (int i = 0; i < 6; i++) {
+                      int n = i;
+                      center(g, TABS[i], 6 + i * slot + slot / 2, 199, i == tab ? PRIMARY : SUB);
+                      hits.add(new Hit(6 + i * slot, 189, slot, 27, () -> {
+                          if (n != tab) { oldTab = tab; tab = n; focused = false; nameFocus = false; velocity = 0; switched = System.nanoTime(); }
+                      }));
+                  }
+                  float f = ease(flyAt, 550);
+                  if (f < 1) {
+                      float tx = 6 + 2 * slot + slot / 2f;
+                      star(g, flyX + (tx - flyX) * f, flyY + (202 - flyY) * f - (float) Math.sin(f * Math.PI) * 30,
+                              2f - f, true);
+                  }
+                  g.pose().popMatrix();
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent e, boolean dbl) {
+                  double x = e.x() / scale - left, y = e.y() / scale - top;
+                  for (var entry : sliderBounds.entrySet()) {
+                      int[] b = entry.getValue();
+                      if (x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) {
+                          drag = sliders.get(entry.getKey());
+                          slide(x);
+                          return true;
+                      }
+                  }
+                  if ((tab == 1 || tab == 2 || tab == 5) && y >= 45 && y < 186 || tab == 7 && y >= 24 && y < 168) {
+                      velocity = 0; target[listIndex()] = scroll[listIndex()];
+                      listPress = true; listMoved = false; pressY = dragY = y;
+                      return true;
+                  }
+                  press(x, y);
+                  return true;
+              }
+
+              private void press(double x, double y) {
+                  for (Hit h : List.copyOf(hits))
+                      if (x >= h.x() && x < h.x() + h.w() && y >= h.y() && y < h.y() + h.h()) {
+                          h.action().run();
+                          return;
+                      }
+              }
+
+              private void slide(double x) {
+                  drag.move().accept(Math.max(0, Math.min(1, (x - drag.x()) / drag.w())));
+              }
+
+              @Override
+              public boolean mouseDragged(MouseButtonEvent e, double dx, double dy) {
+                  double x = e.x() / scale - left, y = e.y() / scale - top;
+                  if (drag != null) slide(x);
+                  else if (listPress) {
+                      if (Math.abs(y - pressY) > 5) listMoved = true;
+                      if (tab == 7 && listMoved) manualUntil = System.currentTimeMillis() + 3000;
+                      float delta = (float) (dragY - y);
+                      dragY = y;
+                      velocity = delta;
+                      target[listIndex()] += delta;
+                  }
+                  return true;
+              }
+
+              @Override
+              public boolean mouseReleased(MouseButtonEvent e) {
+                  if (drag != null) { drag.end().run(); drag = null; }
+                  else if (listPress && !listMoved) press(e.x() / scale - left, e.y() / scale - top);
+                  if (listPress && listMoved) target[listIndex()] += velocity * 8;
+                  listPress = false;
+                  return true;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+                  if (tab == 7) manualUntil = System.currentTimeMillis() + 3000;
+                  if (tab == 1 || tab == 2 || tab == 5 || tab == 7) target[listIndex()] -= (float) sy * 30;
+                  return true;
+              }
+
+              @Override
+              public boolean keyPressed(KeyEvent e) {
+                  if (Main.KEY.matches(e)) { onClose(); return true; }
+                  if (nameFocus && tab == 5) {
+                      if (e.key() == 259 && !newName.isEmpty()) newName = newName.substring(0, newName.length() - 1);
+                      if (e.key() == 257) create();
+                      if (e.key() == 256) nameFocus = false;
+                      return true;
+                  }
+                  if (focused) {
+                      if (e.key() == 259 && !query.isEmpty()) { query = query.substring(0, query.length() - 1); target[1] = 0; }
+                      if (e.key() == 256 || e.key() == 257) focused = false;
+                      return true;
+                  }
+                  return super.keyPressed(e);
+              }
+
+              @Override
+              public boolean charTyped(net.minecraft.client.input.CharacterEvent e) {
+                  if (nameFocus && tab == 5) { newName += e.codepointAsString(); return true; }
+                  if (!focused) return false;
+                  query += e.codepointAsString();
+                  target[1] = 0;
+                  return true;
+              }
+
+              @Override
+              public void onClose() {
+                  p.save();
+                  minecraft.setScreen(parent);
+              }
+
+              @Override
+              public boolean isPauseScreen() { return false; }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/VoicePlugin.java')"
+          cat > 'src/main/java/vizko/music/VoicePlugin.java' <<'VZEOF'
+          package vizko.music;
+
+          import de.maxhenkel.voicechat.api.VoicechatPlugin;
+          import de.maxhenkel.voicechat.api.events.EventRegistration;
+          import de.maxhenkel.voicechat.api.events.MergeClientSoundEvent;
+
+          public class VoicePlugin implements VoicechatPlugin {
+              @Override
+              public String getPluginId() { return "vizkomusic"; }
+
+              @Override
+              public void registerEvents(EventRegistration registration) {
+                  registration.registerEvent(MergeClientSoundEvent.class, this::merge);
+              }
+
+              // tetap dipanggil walau mic mute / tidak bicara
+              private void merge(MergeClientSoundEvent event) {
+                  Player p = Player.INSTANCE;
+                  if (!p.voiceOn || p.paused || p.current == null) return;
+                  short[] frame = p.voiceQueue.poll();
+                  if (frame == null) return;
+                  float v = p.voiceVolume;
+                  for (int i = 0; i < frame.length; i++) frame[i] = (short) (frame[i] * v);
+                  event.mergeAudio(frame);
+              }
+          }
+          VZEOF
+          mkdir -p src/main/java/vizko/music
+          cat > 'src/main/java/vizko/music/AutoSync.java' <<'VZEOF'
+          package vizko.music;
+
+          import javazoom.jl.decoder.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+
+          // geser otomatis: cocokkan waktu lirik dengan bagian lagu yang terdengar vokal
+          public class AutoSync {
+              public static volatile float offset;
+              public static volatile String state = "";
+
+              public static void reset() { offset = 0; state = ""; }
+
+              public static void start(Path song, List<Lyrics.Line> lines) {
+                  state = "Menyamakan...";
+                  Thread t = new Thread(() -> {
+                      try {
+                          float shift = find(envelope(song), lines);
+                          if (!song.equals(Player.INSTANCE.current)) return;
+                          offset = -shift;
+                          state = shift == 0 ? "Pas" : "Auto";
+                      } catch (Throwable e) { state = "Auto gagal"; }
+                  }, "VizkoSync");
+                  t.setDaemon(true);
+                  t.setPriority(Thread.MIN_PRIORITY);
+                  t.start();
+              }
+
+              // kekuatan suara tengah (vokal) per 0.1 detik, dikurangi suara samping
+              private static float[] envelope(Path song) throws Exception {
+                  float[] out = new float[12000];
+                  int used = 0;
+                  try (InputStream in = new BufferedInputStream(Files.newInputStream(song))) {
+                      Bitstream bits = new Bitstream(in);
+                      Decoder decoder = new Decoder();
+                      float ml = 0, mh = 0, sl = 0, sh = 0, sum = 0;
+                      int count = 0;
+                      Header h;
+                      while (used < out.length && (h = bits.readFrame()) != null) {
+                          SampleBuffer buf = (SampleBuffer) decoder.decodeFrame(h, bits);
+                          short[] data = buf.getBuffer();
+                          int ch = buf.getChannelCount(), rate = buf.getSampleFrequency();
+                          float a = (float) (1 - Math.exp(-2 * Math.PI * 3000 / rate));
+                          float b = (float) (1 - Math.exp(-2 * Math.PI * 300 / rate));
+                          for (int i = 0; i + ch <= buf.getBufferLength() && used < out.length; i += ch) {
+                              float mid = ch == 1 ? data[i] : (data[i] + data[i + 1]) / 2f;
+                              float side = ch == 1 ? 0 : (data[i] - data[i + 1]) / 2f;
+                              ml += a * (mid - ml); mh += b * (ml - mh);
+                              sl += a * (side - sl); sh += b * (sl - sh);
+                              sum += Math.abs(ml - mh) - 0.8f * Math.abs(sl - sh);
+                              if (++count == rate / 10) {
+                                  out[used++] = Math.max(0, sum / count);
+                                  sum = 0;
+                                  count = 0;
+                              }
+                          }
+                          bits.closeFrame();
+                      }
+                  }
+                  float[] env = Arrays.copyOf(out, used), sorted = env.clone();
+                  Arrays.sort(sorted);
+                  float ref = used == 0 ? 1 : Math.max(1, sorted[used * 3 / 4]);
+                  for (int i = 0; i < used; i++) env[i] = Math.min(1, env[i] / ref);
+                  return env;
+              }
+
+              // berapa detik lirik harus dimundurkan (positif = vokal mulai lebih lambat)
+              private static float find(float[] env, List<Lyrics.Line> lines) {
+                  int n = env.length;
+                  float[] sum = new float[n + 1];
+                  for (int i = 0; i < n; i++) sum[i + 1] = sum[i] + env[i];
+                  List<int[]> sung = new ArrayList<>(); // {mulai, selesai, ada jeda sebelumnya}
+                  int previous = 0;
+                  for (int i = 0; i < lines.size(); i++) {
+                      var l = lines.get(i);
+                      if (l.text().equals("...")) continue;
+                      int from = Math.round(l.time() * 10);
+                      float end = l.time() + 0.09f * l.text().length() + 0.8f;
+                      if (i + 1 < lines.size()) end = Math.min(end, lines.get(i + 1).time());
+                      int to = Math.max(from + 3, Math.round(end * 10));
+                      sung.add(new int[]{from, to, from - previous > 25 ? 1 : 0});
+                      previous = to;
+                  }
+                  if (sung.size() < 4) return 0;
+                  float best = -9, zero = -9;
+                  int bestShift = 0;
+                  for (int shift = -450; shift <= 1200; shift++) {
+                      float inside = 0, onset = 0;
+                      int length = 0, onsets = 0, fit = 0;
+                      for (int[] line : sung) {
+                          int from = line[0] + shift, to = line[1] + shift;
+                          if (from < 0 || to > n) continue;
+                          fit++;
+                          inside += sum[to] - sum[from];
+                          length += to - from;
+                          if (line[2] == 1 && from >= 20 && from + 15 <= n) {
+                              onset += (sum[from + 15] - sum[from]) / 15 - (sum[from] - sum[from - 20]) / 20;
+                              onsets++;
+                          }
+                      }
+                      if (fit < sung.size() * 0.9f || length == 0 || n <= length) continue;
+                      float score = inside / length - (sum[n] - inside) / (n - length)
+                              + (onsets > 0 ? onset / onsets : 0) - Math.abs(shift) * 0.00002f;
+                      if (shift == 0) zero = score;
+                      if (score > best) { best = score; bestShift = shift; }
+                  }
+                  // hanya geser kalau hasilnya jelas lebih cocok
+                  return best > zero + 0.06f ? bestShift / 10f : 0;
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/java/vizko/music/Lyrics.java')"
+          cat > 'src/main/java/vizko/music/Lyrics.java' <<'VZEOF'
+          package vizko.music;
+
+          import com.google.gson.*;
+          import java.net.URI;
+          import java.net.URLEncoder;
+          import java.net.http.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import java.time.Duration;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class Lyrics {
+              // marks: {indeks huruf, detik} dari LRC per kata
+              public record Line(float time, String text, List<float[]> marks) {}
+              public static volatile String source = "";
+              private static final Pattern WORD = Pattern.compile("<(\\d+):(\\d+(?:\\.\\d+)?)>");
+              public static volatile List<Line> lines = List.of();
+              public static volatile boolean synced;
+              public static volatile String status = "Putar lagu dulu";
+              private static volatile Path song;
+              private static final Pattern STAMP = Pattern.compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]");
+              private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+              public static void update() {
+                  Player p = Player.INSTANCE;
+                  Path c = p.current;
+                  if (c == null || c.equals(song) || !c.equals(p.durationOf)) return;
+                  song = c;
+                  lines = List.of();
+                  status = "Mencari lirik...";
+                      AutoSync.reset();
+                  float duration = p.duration;
+                  Thread t = new Thread(() -> load(c, duration), "VizkoLyrics");
+                  t.setDaemon(true);
+                  t.start();
+              }
+
+              public static void retry() { song = null; }
+
+              // buang embel-embel nama file hasil download
+              private static String clean(String n) {
+                  return n.substring(0, n.length() - 4)
+                          .replaceAll("(?i)y2mate(\\.com)?|\\d{2,3} ?kbps", " ")
+                          .replaceAll("\\([^)]*\\)|\\[[^\\]]*\\]", " ")
+                          .replaceAll("(?i)official|music video|lyrics?( video)?|audio", " ")
+                          .replaceAll("[_|\\-]+", " ").replaceAll("\\s+", " ").trim();
+              }
+
+              private static void load(Path c, float duration) {
+                  try {
+                      String name = c.getFileName().toString();
+                      Path local = c.resolveSibling(name.substring(0, name.length() - 4) + ".lrc");
+                      if (Files.exists(local)) { show(c, Files.readString(local), null, "File .lrc"); return; }
+                      var request = HttpRequest.newBuilder(URI.create("https://lrclib.net/api/search?q="
+                                      + URLEncoder.encode(clean(name), StandardCharsets.UTF_8)))
+                              .header("User-Agent", "VizkoMusic/1.10.0").timeout(Duration.ofSeconds(20)).build();
+                      var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                      JsonObject best = null;
+                      double score = Double.MAX_VALUE;
+                      for (JsonElement el : JsonParser.parseString(response.body()).getAsJsonArray()) {
+                          JsonObject o = el.getAsJsonObject();
+                          if (string(o, "syncedLyrics") == null && string(o, "plainLyrics") == null) continue;
+                          double d = o.has("duration") && !o.get("duration").isJsonNull()
+                                  ? Math.abs(o.get("duration").getAsDouble() - duration) : 500;
+                          if (string(o, "syncedLyrics") == null) d += 1000;
+                          if (d < score) { score = d; best = o; }
+                      }
+                      if (best != null && string(best, "syncedLyrics") != null) {
+                          show(c, string(best, "syncedLyrics"), null, "LRCLIB");
+                          return;
+                      }
+                      String other = ovh(name.substring(0, name.length() - 4));
+                      if (best != null) show(c, null, string(best, "plainLyrics"), "LRCLIB");
+                      else if (other != null) show(c, null, other, "lyrics.ovh");
+                      else if (c.equals(song)) status = "Lirik tidak ketemu";
+                  } catch (Exception e) {
+                      if (c.equals(song)) status = "Gagal ambil lirik, cek internet";
+                  }
+              }
+
+              // sumber cadangan, butuh nama file "Artis - Judul"
+              private static String ovh(String file) {
+                  try {
+                      String[] part = file.split(" - ", 2);
+                      if (part.length < 2) return null;
+                      String artist = clean(part[0] + ".mp3"), title = clean(part[1] + ".mp3");
+                      var request = HttpRequest.newBuilder(URI.create("https://api.lyrics.ovh/v1/"
+                              + enc(artist) + "/" + enc(title))).timeout(Duration.ofSeconds(12)).build();
+                      var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+                      if (response.statusCode() != 200) return null;
+                      String text = string(JsonParser.parseString(response.body()).getAsJsonObject(), "lyrics");
+                      return text == null || text.isBlank() ? null : text;
+                  } catch (Exception e) { return null; }
+              }
+
+              private static String enc(String s) {
+                  return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+              }
+
+              private static float seconds(Matcher m) {
+                  return Integer.parseInt(m.group(1)) * 60 + Float.parseFloat(m.group(2));
+              }
+
+              private static String string(JsonObject o, String key) {
+                  return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : null;
+              }
+
+              private static void show(Path c, String lrc, String plain, String from) {
+                  List<Line> list = new ArrayList<>();
+                  if (lrc != null) for (String row : lrc.split("\\R")) {
+                      Matcher m = STAMP.matcher(row);
+                      if (!m.find()) continue;
+                      float time = seconds(m);
+                      String body = STAMP.matcher(row).replaceAll("").trim();
+                      List<float[]> marks = new ArrayList<>();
+                      StringBuilder text = new StringBuilder();
+                      Matcher w = WORD.matcher(body);
+                      int last = 0;
+                      while (w.find()) {
+                          text.append(body, last, w.start());
+                          marks.add(new float[]{text.length(), seconds(w)});
+                          last = w.end();
+                      }
+                      text.append(body.substring(last));
+                      list.add(new Line(time, text.length() == 0 ? "\u266B" : text.toString(), marks));
+                  }
+                  boolean timed = !list.isEmpty();
+                  String raw = plain != null ? plain : lrc;
+                  if (!timed && raw != null)
+                      for (String row : raw.split("\\R")) if (!row.isBlank()) list.add(new Line(0, row.trim(), List.of()));
+                  if (timed) {
+                          List<Line> out = new ArrayList<>();
+                          if (list.get(0).time() > 4) out.add(new Line(0, "...", List.of()));
+                          for (int i = 0; i < list.size(); i++) {
+                              Line l = list.get(i);
+                              boolean empty = l.text().equals("\u266B");
+                              out.add(empty ? new Line(l.time(), "...", List.of()) : l);
+                              float end = l.time() + 0.09f * l.text().length() + 0.8f;
+                              if (!empty && l.marks().isEmpty() && i + 1 < list.size() && list.get(i + 1).time() - end > 5)
+                                  out.add(new Line(end + 0.5f, "...", List.of()));
+                          }
+                          list = out;
+                      }
+                      if (!c.equals(song)) return;
+                  synced = timed;
+                  source = from;
+                  lines = list;
+                  status = list.isEmpty() ? "Lirik tidak ketemu" : "";
+                      if (timed) AutoSync.start(c, List.copyOf(list));
+              }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/font/inter.json')"
+          cat > 'src/main/resources/assets/vizkomusic/font/inter.json' <<'VZEOF'
+          {"providers":[{"type":"ttf","file":"vizkomusic:inter.ttf","size":8.5,"oversample":6.0},{"type":"reference","id":"minecraft:default"}]}
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/font/lato.json')"
+          cat > 'src/main/resources/assets/vizkomusic/font/lato.json' <<'VZEOF'
+          {"providers":[{"type":"ttf","file":"vizkomusic:lato.ttf","size":8.5,"oversample":6.0},{"type":"reference","id":"minecraft:default"}]}
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/font/ubuntu.json')"
+          cat > 'src/main/resources/assets/vizkomusic/font/ubuntu.json' <<'VZEOF'
+          {"providers":[{"type":"ttf","file":"vizkomusic:ubuntu.ttf","size":8.5,"oversample":6.0},{"type":"reference","id":"minecraft:default"}]}
+          VZEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/vizkomusic/font/ui.json')"
+          cat > 'src/main/resources/assets/vizkomusic/font/ui.json' <<'VZEOF'
+          {
+            "providers": [
+              { "type": "ttf", "file": "vizkomusic:poppins.ttf", "size": 8.5, "oversample": 6.0 },
+              { "type": "reference", "id": "minecraft:default" }
+            ]
+          }
+          VZEOF
+      - name: Ambil font Poppins
+        run: |
+          mkdir -p src/main/resources/assets/vizkomusic/font
+          base=https://raw.githubusercontent.com/google/fonts/main/ofl/poppins
+          curl -fL $base/Poppins-Medium.ttf -o src/main/resources/assets/vizkomusic/font/poppins.ttf
+          curl -fL $base/OFL.txt -o src/main/resources/POPPINS-OFL.txt
+          root=https://raw.githubusercontent.com/google/fonts/main
+          out=src/main/resources/assets/vizkomusic/font
+          curl -gfL "$root/ofl/inter/Inter%5Bopsz,wght%5D.ttf" -o $out/inter.ttf
+          curl -fL $root/ofl/lato/Lato-Regular.ttf -o $out/lato.ttf
+          curl -fL $root/ufl/ubuntu/Ubuntu-Medium.ttf -o $out/ubuntu.ttf
+          curl -fL $root/ofl/inter/OFL.txt -o src/main/resources/INTER-OFL.txt
+          curl -fL $root/ofl/lato/OFL.txt -o src/main/resources/LATO-OFL.txt
+          curl -fL $root/ufl/ubuntu/UFL.txt -o src/main/resources/UBUNTU-UFL.txt
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizkomusic-v1.10.0
+          path: build/libs/*.jar
