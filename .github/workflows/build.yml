@@ -1,0 +1,514 @@
+name: Build Vizko Client v1.0.0
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.14.3' }
+
+      - name: Ambil source mod lama
+        run: |
+          cat > ambil.py <<'EOF'
+          import os, subprocess, yaml
+          for n in ['fps', 'music', 'anchor']:
+              doc = yaml.safe_load(open(f'mods-lama/{n}.yml', encoding='utf-8'))
+              os.makedirs(f'_src/{n}', exist_ok=True)
+              for s in doc['jobs']['build']['steps']:
+                  run = s.get('run', '')
+                  if run and not run.strip().startswith('gradle'):
+                      subprocess.run(['bash', '-e', '-c', run], cwd=f'_src/{n}', check=True)
+          EOF
+          python3 ambil.py
+          mkdir -p src/main
+          for n in fps music anchor; do cp -r _src/$n/src/main/. src/main/; done
+          rm -f src/main/resources/fabric.mod.json
+
+      - name: Tulis source client
+        run: |
+          J=src/main/java/vizko/client
+          mkdir -p $J/mixin src/main/resources/assets/vizkoclient/lang
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { maven { url = 'https://maven.fabricmc.net/' }; gradlePluginPortal() } }
+          rootProject.name = 'vizkoclient'
+          EOF
+          echo 'org.gradle.jvmargs=-Xmx2G' > gradle.properties
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
+          version = '1.0.0'
+          repositories {
+              mavenCentral()
+              maven { url = 'https://maven.maxhenkel.de/repository/public' }
+          }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.17.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.4+1.21.10'
+              compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.6.0'
+              implementation 'javazoom:jlayer:1.0.1'
+              include 'javazoom:jlayer:1.0.1'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "vizkoclient",
+            "version": "1.0.0",
+            "name": "Vizko Client",
+            "authors": ["Vizko Vico"],
+            "environment": "client",
+            "entrypoints": {
+              "client": ["vizko.client.Client", "vizko.fps.VizkoFps", "vizko.music.Main", "com.vizko.anchorassist.AnchorAssist"],
+              "voicechat": ["vizko.music.VoicePlugin"]
+            },
+            "mixins": ["vizkoclient.mixins.json"],
+            "depends": { "minecraft": "1.21.10", "fabricloader": ">=0.17.0", "fabric-api": "*" },
+            "breaks": { "vizkofps": "*", "vizkomusic": "*", "anchorassist": "*" }
+          }
+          EOF
+          cat > src/main/resources/vizkoclient.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "vizko.client.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["PopM", "PopSizeM", "DeathM", "BoardM", "NameM", "OutlineM", "SkinM", "FrameM"],
+            "injectors": { "defaultRequire": 0 }
+          }
+          EOF
+          echo '{"key.vizkoclient.menu":"Buka Vizko Client","key.category.vizkoclient.main":"Vizko Client"}' \
+            > src/main/resources/assets/vizkoclient/lang/en_us.json
+
+          cat > $J/Cfg.java <<'EOF'
+          package vizko.client;
+
+          import com.google.gson.Gson;
+          import java.nio.file.*;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          public class Cfg {
+              public boolean totem = true, crystal = false, noDeath = true, hideBoard = false,
+                      counter = true, outline = true, skin = false, cape = false, slim = false;
+              public int popSize = 100, color = 0, crystalMs = 50;
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("vizkoclient.json");
+              public static Cfg I = load();
+
+              private static Cfg load() {
+                  try {
+                      Cfg c = new Gson().fromJson(Files.readString(FILE), Cfg.class);
+                      if (c != null) return c;
+                  } catch (Exception ignored) {}
+                  return new Cfg();
+              }
+              public void save() {
+                  try { Files.writeString(FILE, new Gson().toJson(this)); } catch (Exception ignored) {}
+              }
+          }
+          EOF
+
+          cat > $J/Client.java <<'EOF'
+          package vizko.client;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import java.util.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.resources.ResourceLocation;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.phys.AABB;
+
+          public class Client implements ClientModInitializer {
+              private static final Map<UUID, ArrayDeque<Long>> POPS = new HashMap<>();
+              private static long myPop, placedAt;
+              private static BlockPos base;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping.Category cat = KeyMapping.Category.register(
+                          ResourceLocation.fromNamespaceAndPath("vizkoclient", "main"));
+                  KeyMapping key = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.vizkoclient.menu", InputConstants.Type.KEYSYM, 344, cat)); // Right Shift
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (key.consumeClick()) if (mc.screen == null) mc.setScreen(new Menu());
+                  });
+
+                  // totem assist: buka inventory dalam 3 detik setelah pop
+                  ScreenEvents.AFTER_INIT.register((mc, screen, w, h) -> {
+                      if (!Cfg.I.totem || !(screen instanceof InventoryScreen) || mc.player == null || mc.gameMode == null) return;
+                      if (System.currentTimeMillis() - myPop > 3000) return;
+                      if (mc.player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
+                      for (int i = 9; i <= 44; i++) {
+                          if (mc.player.inventoryMenu.slots.get(i).getItem().is(Items.TOTEM_OF_UNDYING)) {
+                              mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId, i, 40, ClickType.SWAP, mc.player);
+                              myPop = 0;
+                              return;
+                          }
+                      }
+                  });
+
+                  // crystal assist
+                  UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+                      if (!Cfg.I.crystal || !world.isClientSide() || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
+                      BlockPos pos = hit.getBlockPos();
+                      var state = world.getBlockState(pos);
+                      if (!state.is(Blocks.OBSIDIAN) && !state.is(Blocks.BEDROCK)) return InteractionResult.PASS;
+                      if (player.getMainHandItem().isEmpty()) {
+                          for (int i = 0; i < 9; i++) {
+                              if (player.getInventory().getItem(i).is(Items.END_CRYSTAL)) {
+                                  player.getInventory().setSelectedSlot(i);
+                                  break;
+                              }
+                          }
+                      }
+                      if (player.getMainHandItem().is(Items.END_CRYSTAL)) {
+                          base = pos.immutable();
+                          placedAt = System.currentTimeMillis();
+                      }
+                      return InteractionResult.PASS;
+                  });
+              }
+
+              public static void frame() {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (base == null || mc.player == null || mc.level == null || mc.gameMode == null) return;
+                  long age = System.currentTimeMillis() - placedAt;
+                  if (age > 1500) { base = null; return; }
+                  if (age < Cfg.I.crystalMs) return;
+                  var list = mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(base.above()));
+                  if (list.isEmpty()) return;
+                  mc.gameMode.attack(mc.player, list.get(0));
+                  mc.player.swing(InteractionHand.MAIN_HAND);
+                  base = null;
+              }
+
+              public static void pop(UUID id) {
+                  long now = System.currentTimeMillis();
+                  POPS.computeIfAbsent(id, k -> new ArrayDeque<>()).add(now);
+                  var me = Minecraft.getInstance().player;
+                  if (me != null && me.getUUID().equals(id)) myPop = now;
+              }
+
+              // jumlah pop dalam 30 menit terakhir
+              public static int pops(UUID id) {
+                  var q = POPS.get(id);
+                  if (q == null) return 0;
+                  while (!q.isEmpty() && System.currentTimeMillis() - q.peek() > 1_800_000) q.poll();
+                  return q.size();
+              }
+          }
+          EOF
+
+          cat > $J/Skins.java <<'EOF'
+          package vizko.client;
+
+          import com.mojang.blaze3d.platform.NativeImage;
+          import java.io.InputStream;
+          import java.nio.file.*;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.texture.DynamicTexture;
+          import net.minecraft.core.ClientAsset;
+          import net.minecraft.resources.ResourceLocation;
+
+          public class Skins {
+              public static ClientAsset.Texture skin, cape;
+              public static String status = "";
+              private static boolean loaded;
+
+              public static Path folder() { return Minecraft.getInstance().gameDirectory.toPath().resolve("vizkoclient"); }
+
+              public static void load() {
+                  if (!loaded) reload();
+              }
+              public static void reload() {
+                  loaded = true;
+                  try { Files.createDirectories(folder()); } catch (Exception ignored) {}
+                  skin = read("skin");
+                  cape = read("cape");
+                  status = "Skin: " + (skin == null ? "tidak ada" : "ok") + ", cape: " + (cape == null ? "tidak ada" : "ok");
+              }
+              private static ClientAsset.Texture read(String name) {
+                  try (InputStream in = Files.newInputStream(folder().resolve(name + ".png"))) {
+                      NativeImage img = NativeImage.read(in);
+                      ResourceLocation id = ResourceLocation.fromNamespaceAndPath("vizkoclient", "custom/" + name);
+                      Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(() -> name, img));
+                      return new ClientAsset.ResourceTexture(id, id);
+                  } catch (Exception e) { return null; }
+              }
+          }
+          EOF
+
+          cat > $J/Menu.java <<'EOF'
+          package vizko.client;
+
+          import java.util.function.Supplier;
+          import net.minecraft.Util;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.AbstractWidget;
+          import net.minecraft.client.gui.narration.NarrationElementOutput;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.network.chat.Component;
+
+          public class Menu extends Screen {
+              private static final String[] COLORS = {"Ungu", "Putih", "Merah", "Hijau", "Biru"};
+              private int n, w;
+
+              Menu() { super(Component.literal("Vizko Client")); }
+
+              @Override
+              protected void init() {
+                  Cfg c = Cfg.I;
+                  n = 0;
+                  w = Math.min(130, (width - 20) / 3);
+                  add(() -> "Totem Assist: " + on(c.totem), () -> c.totem = !c.totem);
+                  add(() -> "Crystal Assist: " + on(c.crystal), () -> c.crystal = !c.crystal);
+                  add(() -> "Jeda crystal: " + c.crystalMs + "ms", () -> c.crystalMs = (c.crystalMs + 25) % 225);
+                  add(() -> "No Death Anim: " + on(c.noDeath), () -> c.noDeath = !c.noDeath);
+                  add(() -> "Totem Pop: " + c.popSize + "%", () -> c.popSize = c.popSize >= 200 ? 25 : c.popSize + 25);
+                  add(() -> "Totem Counter: " + on(c.counter), () -> c.counter = !c.counter);
+                  add(() -> "Sembunyi Skor: " + on(c.hideBoard), () -> c.hideBoard = !c.hideBoard);
+                  add(() -> "Block Outline: " + on(c.outline), () -> c.outline = !c.outline);
+                  add(() -> "Warna: " + COLORS[c.color], () -> c.color = (c.color + 1) % COLORS.length);
+                  add(() -> "Skin: " + on(c.skin), () -> { c.skin = !c.skin; Skins.reload(); });
+                  add(() -> "Model: " + (c.slim ? "Slim" : "Wide"), () -> c.slim = !c.slim);
+                  add(() -> "Cape: " + on(c.cape), () -> { c.cape = !c.cape; Skins.reload(); });
+                  add(() -> "Reload skin/cape", Skins::reload);
+                  add(() -> "Music Player", () -> minecraft.setScreen(new vizko.music.MusicScreen(this)));
+                  add(() -> "FPS / Fake FPS", () -> command("fpsc"));
+                  add(() -> "Anchor Assist", () -> command("anchor"));
+                  add(() -> "YouTube", () -> Util.getPlatform().openUri("https://m.youtube.com"));
+                  add(() -> "Google", () -> Util.getPlatform().openUri("https://www.google.com"));
+              }
+
+              private void command(String s) {
+                  var player = minecraft.player;
+                  onClose();
+                  if (player != null) player.connection.sendCommand(s);
+              }
+
+              private static String on(boolean b) { return b ? "ON" : "OFF"; }
+
+              private void add(Supplier<String> label, Runnable action) {
+                  int x = width / 2 - (w * 3 + 8) / 2 + (n % 3) * (w + 4);
+                  int y = 26 + (n / 3) * 22;
+                  n++;
+                  addRenderableWidget(new AbstractWidget(x, y, w, 20, Component.empty()) {
+                      @Override
+                      protected void renderWidget(GuiGraphics g, int mx, int my, float dt) {
+                          String s = label.get();
+                          boolean active = s.endsWith(": ON");
+                          int color = active ? 0xFFD0BCFF : isHovered() ? 0xFF4A4458 : 0xFF2B2930;
+                          g.fill(getX() + 2, getY(), getX() + width - 2, getY() + height, color);
+                          g.fill(getX(), getY() + 2, getX() + width, getY() + height - 2, color);
+                          g.drawCenteredString(Menu.this.font, s, getX() + width / 2, getY() + 6,
+                                  active ? 0xFF381E72 : 0xFFE6E1E5);
+                      }
+                      @Override
+                      public void onClick(MouseButtonEvent e, boolean dbl) {
+                          action.run();
+                          Cfg.I.save();
+                      }
+                      @Override
+                      protected void updateWidgetNarration(NarrationElementOutput out) {
+                          defaultButtonNarrationText(out);
+                      }
+                  });
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float dt) {
+                  super.render(g, mx, my, dt);
+                  g.drawCenteredString(font, "Vizko Client", width / 2, 10, 0xFFD0BCFF);
+                  g.drawCenteredString(font, Skins.status, width / 2, height - 12, 0xFFCAC4D0);
+              }
+
+              @Override
+              public boolean isPauseScreen() { return false; }
+          }
+          EOF
+
+          M=$J/mixin
+          cat > $M/PopM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.multiplayer.ClientPacketListener;
+          import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
+          import net.minecraft.world.entity.player.Player;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPacketListener.class)
+          public class PopM {
+              @Inject(method = "handleEntityEvent", at = @At("TAIL"))
+              private void vizko$pop(ClientboundEntityEventPacket p, CallbackInfo ci) {
+                  var level = Minecraft.getInstance().level;
+                  if (level != null && p.getEventId() == 35 && p.getEntity(level) instanceof Player pl)
+                      vizko.client.Client.pop(pl.getUUID());
+              }
+          }
+          EOF
+          cat > $M/PopSizeM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.renderer.ScreenEffectRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+
+          @Mixin(ScreenEffectRenderer.class)
+          public class PopSizeM {
+              @ModifyArg(method = "renderItemActivationAnimation", index = 0,
+                      at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/PoseStack;scale(FFF)V"))
+              private float vizko$x(float v) { return v * vizko.client.Cfg.I.popSize / 100f; }
+              @ModifyArg(method = "renderItemActivationAnimation", index = 1,
+                      at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/PoseStack;scale(FFF)V"))
+              private float vizko$y(float v) { return v * vizko.client.Cfg.I.popSize / 100f; }
+              @ModifyArg(method = "renderItemActivationAnimation", index = 2,
+                      at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/PoseStack;scale(FFF)V"))
+              private float vizko$z(float v) { return v * vizko.client.Cfg.I.popSize / 100f; }
+          }
+          EOF
+          cat > $M/DeathM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.renderer.entity.LivingEntityRenderer;
+          import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.Pose;
+          import net.minecraft.world.entity.player.Player;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(LivingEntityRenderer.class)
+          public class DeathM {
+              @Inject(method = "extractRenderState(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V",
+                      at = @At("TAIL"))
+              private void vizko$stand(LivingEntity e, LivingEntityRenderState s, float dt, CallbackInfo ci) {
+                  if (!vizko.client.Cfg.I.noDeath || !(e instanceof Player)) return;
+                  s.deathTime = 0;
+                  if (s.pose == Pose.DYING) s.pose = Pose.STANDING;
+              }
+          }
+          EOF
+          cat > $M/BoardM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.gui.Gui;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Gui.class)
+          public class BoardM {
+              @Inject(method = "renderScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+              private void vizko$hide(CallbackInfo ci) {
+                  if (vizko.client.Cfg.I.hideBoard) ci.cancel();
+              }
+          }
+          EOF
+          cat > $M/NameM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.entity.player.Player;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Player.class)
+          public class NameM {
+              @Inject(method = "getDisplayName", at = @At("RETURN"), cancellable = true)
+              private void vizko$count(CallbackInfoReturnable<Component> cir) {
+                  Player p = (Player) (Object) this;
+                  if (!vizko.client.Cfg.I.counter || !p.level().isClientSide()) return;
+                  int n = vizko.client.Client.pops(p.getUUID());
+                  if (n > 0) cir.setReturnValue(cir.getReturnValue().copy()
+                          .append(Component.literal(" -" + n).withStyle(ChatFormatting.RED)));
+              }
+          }
+          EOF
+          cat > $M/OutlineM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.renderer.LevelRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+
+          @Mixin(LevelRenderer.class)
+          public class OutlineM {
+              @ModifyVariable(method = "renderHitOutline", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+              private int vizko$color(int old) {
+                  if (!vizko.client.Cfg.I.outline) return old;
+                  int[] c = {0xFFD0BCFF, 0xFFFFFFFF, 0xFFFF5555, 0xFF55FF55, 0xFF55AAFF};
+                  return c[vizko.client.Cfg.I.color];
+              }
+          }
+          EOF
+          cat > $M/SkinM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.player.AbstractClientPlayer;
+          import net.minecraft.world.entity.player.PlayerModelType;
+          import net.minecraft.world.entity.player.PlayerSkin;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+          import vizko.client.Cfg;
+          import vizko.client.Skins;
+
+          @Mixin(AbstractClientPlayer.class)
+          public class SkinM {
+              @Inject(method = "getSkin", at = @At("RETURN"), cancellable = true)
+              private void vizko$skin(CallbackInfoReturnable<PlayerSkin> cir) {
+                  if ((Object) this != Minecraft.getInstance().player || !(Cfg.I.skin || Cfg.I.cape)) return;
+                  Skins.load();
+                  PlayerSkin o = cir.getReturnValue();
+                  boolean s = Cfg.I.skin && Skins.skin != null, c = Cfg.I.cape && Skins.cape != null;
+                  cir.setReturnValue(new PlayerSkin(s ? Skins.skin : o.body(), c ? Skins.cape : o.cape(),
+                          c ? Skins.cape : o.elytra(),
+                          s ? (Cfg.I.slim ? PlayerModelType.SLIM : PlayerModelType.WIDE) : o.model(), o.secure()));
+              }
+          }
+          EOF
+          cat > $M/FrameM.java <<'EOF'
+          package vizko.client.mixin;
+
+          import net.minecraft.client.renderer.GameRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(GameRenderer.class)
+          public class FrameM {
+              @Inject(method = "render", at = @At("HEAD"))
+              private void vizko$frame(CallbackInfo ci) { vizko.client.Client.frame(); }
+          }
+          EOF
+
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizkoclient-v1.0.0-mc1.21.10
+          path: build/libs/*.jar
